@@ -1,0 +1,17 @@
+services:
+  - type: web
+    name: olx-telegram-alert-bot
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: python main.py
+    healthCheckPath: /health
+    envVars:
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: ALLOWED_USER_ID
+        sync: false
+      - key: DATABASE_URL
+        sync: false
+      - key: DEFAULT_INTERVAL_MINUTES
+        value: "10"

@@ -1,0 +1,184 @@
+"""Unit tests for OLX URL parsing, keyword exclusions, change/price detection, and SQLite DB."""
+
+from __future__ import annotations
+
+import os
+import tempfile
+import unittest
+
+from db import Database
+from monitor import detect_changes, format_event_message, format_sample_ads_message
+from olx import (
+    InvalidOlxUrlError,
+    OlxAd,
+    matches_excluded_word,
+    normalize_olx_url,
+)
+
+
+def _sample_ad(
+    ad_id: int = 1001,
+    title: str = "Subwoofer JBL 500W",
+    price_value: float | None = 800.0,
+    price_currency: str | None = "RON",
+    price_display: str = "800 lei",
+    created_time: str = "2026-12-30T10:00:00+02:00",
+    last_refresh_time: str = "2026-12-30T10:00:00+02:00",
+    is_promoted: bool = False,
+    description: str = "Stare foarte bună",
+) -> OlxAd:
+    return OlxAd(
+        ad_id=ad_id,
+        title=title,
+        url=f"https://www.olx.ro/d/oferta/test-ID{ad_id}.html",
+        price_display=price_display,
+        price_value=price_value,
+        price_currency=price_currency,
+        negotiable=False,
+        location="Constanta, Harsova",
+        created_time=created_time,
+        last_refresh_time=last_refresh_time,
+        is_promoted=is_promoted,
+        photo_url=None,
+        description=description,
+    )
+
+
+class TestOlxUrlAndFilters(unittest.TestCase):
+    def test_normalize_mobile_url(self) -> None:
+        raw = (
+            "https://m.olx.ro/harsova_76559/q-Subwoofer/"
+            "?search%5Bdist%5D=75&search%5Bfilter_float_price:from%5D=200&utm_source=app"
+        )
+        orig, fetch = normalize_olx_url(raw)
+        self.assertTrue(orig.startswith("https://www.olx.ro/harsova_76559/q-Subwoofer/"))
+        self.assertNotIn("utm_source", orig)
+        self.assertNotIn("[", orig)
+        self.assertNotIn("]", orig)
+        self.assertIn("search%5Border%5D=created_at:desc", fetch)
+        self.assertIn("search%5Bdist%5D=75", fetch)
+
+    def test_reject_single_ad_url(self) -> None:
+        with self.assertRaises(InvalidOlxUrlError):
+            normalize_olx_url("https://www.olx.ro/d/oferta/subwoofer-jbl-IDlcRx5.html")
+
+    def test_reject_non_olx_url(self) -> None:
+        with self.assertRaises(InvalidOlxUrlError):
+            normalize_olx_url("https://www.publi24.ro/anunturi/")
+
+    def test_excluded_words_diacritic_insensitive(self) -> None:
+        ad = _sample_ad(title="Telefon cu husă și sticlă", description="Vândut de la amanet")
+        self.assertEqual(matches_excluded_word(ad, "defect, husa, sticla"), "husa")
+        self.assertEqual(matches_excluded_word(ad, "amanet"), "amanet")
+        self.assertIsNone(matches_excluded_word(ad, "defect, spart"))
+
+
+class TestChangeDetectionAndDb(unittest.TestCase):
+    def setUp(self) -> None:
+        fd, self.db_path = tempfile.mkstemp(suffix=".db")
+        os.close(fd)
+        self.db = Database(sqlite_path=self.db_path)
+        self.filter_rec = self.db.create_filter(
+            chat_id=12345,
+            name='"Subwoofer" • Harsova (+75km)',
+            original_url="https://www.olx.ro/harsova_76559/q-Subwoofer/",
+            fetch_url="https://www.olx.ro/harsova_76559/q-Subwoofer/?search[order]=created_at:desc",
+            interval_minutes=5,
+            excluded_words="amanet, defect",
+        )
+
+    def tearDown(self) -> None:
+        if os.path.exists(self.db_path):
+            os.remove(self.db_path)
+
+    def test_new_price_drop_price_up_and_refresh(self) -> None:
+        # Seed initial ads
+        ad1 = _sample_ad(ad_id=1, price_value=1000.0, price_display="1 000 lei")
+        ad2 = _sample_ad(ad_id=2, price_value=500.0, price_display="500 lei")
+        ad3 = _sample_ad(ad_id=3, price_value=300.0, price_display="300 lei")
+        self.db.upsert_seen_ads(self.filter_rec.id, [ad1, ad2, ad3])
+
+        # Next poll:
+        # - ad1 drops price 1000 -> 800 AND refreshes
+        # - ad2 increases price 500 -> 600
+        # - ad3 refreshes with same price
+        # - ad4 is brand new
+        # - ad5 is excluded ("amanet")
+        next_ads = [
+            _sample_ad(ad_id=4, title="Subwoofer nou", price_value=450.0, price_display="450 lei"),
+            _sample_ad(
+                ad_id=1,
+                price_value=800.0,
+                price_display="800 lei",
+                last_refresh_time="2026-12-31T12:00:00+02:00",
+            ),
+            _sample_ad(ad_id=2, price_value=600.0, price_display="600 lei"),
+            _sample_ad(
+                ad_id=3,
+                price_value=300.0,
+                price_display="300 lei",
+                last_refresh_time="2026-12-31T13:00:00+02:00",
+            ),
+            _sample_ad(ad_id=5, title="Subwoofer amanet super oferta", price_value=250.0, price_display="250 lei"),
+        ]
+
+        seen_map = self.db.get_seen_ads_map(self.filter_rec.id)
+        events, to_upsert = detect_changes(self.filter_rec, next_ads, seen_map)
+        self.assertEqual(len(to_upsert), 5)
+
+        by_id = {e.ad.ad_id: e for e in events}
+        self.assertEqual(set(by_id.keys()), {1, 2, 3, 4})
+
+        # Verify price drop before -> after formatting
+        self.assertEqual(by_id[1].kind, "price_down")
+        self.assertEqual(by_id[1].price_diff, -200.0)
+        self.assertEqual(by_id[1].price_diff_pct, -20.0)
+        self.assertTrue(by_id[1].also_refreshed)
+        msg1 = format_event_message(by_id[1], self.filter_rec)
+        self.assertIn("<s>1 000 lei</s> → <b>800 lei</b>", msg1)
+        self.assertIn("-200 lei", msg1)
+        self.assertIn("-20.0%", msg1)
+
+        # Verify price increase
+        self.assertEqual(by_id[2].kind, "price_up")
+        msg2 = format_event_message(by_id[2], self.filter_rec)
+        self.assertIn("<s>500 lei</s> → <b>600 lei</b>", msg2)
+
+        # Verify refresh only
+        self.assertEqual(by_id[3].kind, "refreshed")
+        msg3 = format_event_message(by_id[3], self.filter_rec)
+        self.assertIn("Anunț reactualizat", msg3)
+
+        # Verify brand new ad
+        self.assertEqual(by_id[4].kind, "new")
+        msg4 = format_event_message(by_id[4], self.filter_rec)
+        self.assertIn("Anunț nou", msg4)
+
+        # Verify DB update prevents re-alerting on identical subsequent poll
+        self.db.upsert_seen_ads(self.filter_rec.id, to_upsert)
+        events_again, _ = detect_changes(self.filter_rec, next_ads, self.db.get_seen_ads_map(self.filter_rec.id))
+        self.assertEqual(events_again, [])
+
+    def test_sample_ads_preview_prioritizes_non_promoted(self) -> None:
+        ads = [
+            _sample_ad(ad_id=10, title="Promovat 1", is_promoted=True),
+            _sample_ad(ad_id=11, title="Normal 1", is_promoted=False),
+            _sample_ad(ad_id=12, title="Normal 2", is_promoted=False),
+            _sample_ad(ad_id=13, title="Normal 3", is_promoted=False),
+            _sample_ad(ad_id=14, title="Normal 4", is_promoted=False),
+            _sample_ad(ad_id=15, title="Normal 5", is_promoted=False),
+            _sample_ad(ad_id=16, title="Normal 6", is_promoted=False),
+        ]
+        preview = format_sample_ads_message(ads, limit=5)
+        self.assertIn("primele 5 anunțuri existente", preview)
+        self.assertIn("Normal 1", preview)
+        self.assertIn("Normal 5", preview)
+        self.assertNotIn("Promovat 1", preview)
+        self.assertNotIn("Normal 6", preview)
+
+        empty_preview = format_sample_ads_message([], limit=5)
+        self.assertIn("nu există anunțuri", empty_preview)
+
+
+if __name__ == "__main__":
+    unittest.main()

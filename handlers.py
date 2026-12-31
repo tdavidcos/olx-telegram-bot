@@ -1,0 +1,562 @@
+"""Telegram bot command & inline-button handlers (modeled after @AlertaAnuntBot)."""
+
+from __future__ import annotations
+
+import asyncio
+import html
+import logging
+import time
+from typing import Any
+
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.constants import ParseMode
+from telegram.error import TelegramError
+from telegram.ext import (
+    Application,
+    CallbackQueryHandler,
+    CommandHandler,
+    ContextTypes,
+    MessageHandler,
+    filters,
+)
+
+from config import Config
+from db import Database, FilterRecord
+from monitor import check_filter_once, format_sample_ads_message
+from olx import (
+    InvalidOlxUrlError,
+    OlxFetchError,
+    fetch_olx_search,
+    normalize_olx_url,
+    parse_excluded_words,
+)
+
+logger = logging.getLogger(__name__)
+
+FREQUENCY_OPTIONS = [1, 2, 3, 5, 10, 15, 20, 30, 60]
+
+# Per-user pending text input modes stored in context.user_data:
+# - {"mode": "awaiting_url"}
+# - {"mode": "awaiting_excluded", "filter_id": int, "is_new": bool}
+
+
+def _is_authorized(update: Update, config: Config) -> bool:
+    if not config.allowed_user_ids:
+        return True
+    user = update.effective_user
+    return bool(user and user.id in config.allowed_user_ids)
+
+
+async def _reject_unauthorized(update: Update) -> None:
+    if update.message:
+        await update.message.reply_text("🔒 Acesta este un bot personal.")
+    elif update.callback_query:
+        await update.callback_query.answer("🔒 Acces restricționat.", show_alert=True)
+
+
+def _format_interval(minutes: int) -> str:
+    if minutes >= 60 and minutes % 60 == 0:
+        return f"{minutes // 60}h"
+    return f"{minutes}m"
+
+
+def _build_filter_keyboard(rec: FilterRecord) -> InlineKeyboardMarkup:
+    status_icon = "🟢" if rec.active else "⏸"
+    excl_list = parse_excluded_words(rec.excluded_words)
+    excl_label = f"🚫 ({len(excl_list)})" if excl_list else "🚫"
+    upd_label = "🔄 Act: DA" if rec.notify_updates else "🔄 Act: NU"
+    pause_label = "⏸ Pauză" if rec.active else "▶ Pornește"
+
+    return InlineKeyboardMarkup(
+        [
+            [InlineKeyboardButton(f"{status_icon} {rec.name} ↗", url=rec.original_url)],
+            [
+                InlineKeyboardButton(excl_label, callback_data=f"excl:{rec.id}"),
+                InlineKeyboardButton(f"⏱ {_format_interval(rec.interval_minutes)}", callback_data=f"freqmenu:{rec.id}"),
+                InlineKeyboardButton(upd_label, callback_data=f"togupd:{rec.id}"),
+            ],
+            [
+                InlineKeyboardButton("🔎 Verifică", callback_data=f"check:{rec.id}"),
+                InlineKeyboardButton(pause_label, callback_data=f"toggle:{rec.id}"),
+                InlineKeyboardButton("🗑", callback_data=f"delask:{rec.id}"),
+            ],
+        ]
+    )
+
+
+def _build_filter_summary_text(rec: FilterRecord) -> str:
+    status = "🟢 Activ" if rec.active else "⏸ În pauză"
+    excl = rec.excluded_words.strip() or "niciunul"
+    upd = "DA (preț + reactualizări)" if rec.notify_updates else "DOAR anunțuri noi & modificări preț"
+    checked_ago = "niciodată"
+    if rec.last_checked_at > 0:
+        mins = max(0, int((time.time() - rec.last_checked_at) // 60))
+        checked_ago = "acum <1m" if mins == 0 else f"acum {mins}m"
+
+    lines = [
+        f"<b>{html.escape(rec.name)}</b>",
+        f"Status: {status} · Frecvență: <b>{_format_interval(rec.interval_minutes)}</b> · Ultima verificare: {checked_ago}",
+        f"🚫 Cuvinte excluse: <code>{html.escape(excl)}</code>",
+        f"🔄 Actualizări: {upd}",
+    ]
+    if rec.last_error:
+        lines.append(f"⚠️ Ultima eroare: <i>{html.escape(rec.last_error)}</i>")
+    return "\n".join(lines)
+
+
+def _build_freq_keyboard(filter_id: int, current_minutes: int, back_to_card: bool = True) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = []
+    row: list[InlineKeyboardButton] = []
+    for mins in FREQUENCY_OPTIONS:
+        mark = "✅ " if mins == current_minutes else ""
+        row.append(
+            InlineKeyboardButton(
+                f"{mark}{_format_interval(mins)}",
+                callback_data=f"setfreq:{filter_id}:{mins}:{1 if back_to_card else 0}",
+            )
+        )
+        if len(row) == 3:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    if back_to_card:
+        rows.append([InlineKeyboardButton("← Înapoi", callback_data=f"card:{filter_id}")])
+    return InlineKeyboardMarkup(rows)
+
+
+def register_handlers(app: Application, db: Database, config: Config) -> None:
+    """Attach all command, text, and inline-callback handlers to the Telegram Application."""
+
+    async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not _is_authorized(update, config):
+            await _reject_unauthorized(update)
+            return
+
+        context.user_data.clear()
+        user_id = update.effective_user.id if update.effective_user else 0
+        lock_hint = ""
+        if not config.allowed_user_ids:
+            lock_hint = (
+                f"\n\n🔐 <b>Sfat securitate:</b> ID-ul tău Telegram este <code>{user_id}</code>. "
+                f"Pune <code>ALLOWED_USER_ID={user_id}</code> în variabilele de mediu ca doar tu să poți folosi botul."
+            )
+
+        await update.message.reply_text(
+            "👋 <b>OLX Alert Bot Personal</b>\n\n"
+            "Primești notificări instant când apar:\n"
+            "• 🆕 <b>Anunțuri noi</b> pe căutările tale OLX\n"
+            "• 📉/📈 <b>Modificări de preț</b> (afișate <s>înainte</s> → <b>după</b> + diferența)\n"
+            "• 🔄 <b>Anunțuri reactualizate</b>\n\n"
+            "<b>Comenzi:</b>\n"
+            "/add — ➕ Adaugă un link de căutare OLX\n"
+            "/list — 📝 Gestionează filtrele (frecvență, cuvinte excluse, pauză, ștergere)\n"
+            "/check — 🔄 Verifică acum toate filtrele active\n"
+            "/stats — 📊 Statistici bot\n"
+            "/clear — 🗑 Șterge notificările recente (ultimele 48h)"
+            f"{lock_hint}",
+            parse_mode=ParseMode.HTML,
+        )
+
+    async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not _is_authorized(update, config):
+            await _reject_unauthorized(update)
+            return
+
+        await update.message.reply_text(
+            "📖 <b>Cum folosești botul:</b>\n\n"
+            "1. Intră pe <b>olx.ro</b> (sau în aplicația OLX), caută produsul dorit și aplică toate filtrele (preț, oraș, rază, categorie).\n"
+            "2. Copiază link-ul căutării și trimite-l aici după /add (sau direct ca mesaj!).\n"
+            "3. Alege <b>frecvența</b> (ex. 1m, 5m, 10m, 20m) și opțional <b>cuvinte excluse</b> (ex: <code>amanet, defect, husa</code>).\n\n"
+            "💡 Poți modifica oricând frecvența, cuvintele excluse sau să pui pe pauză din /list.",
+            parse_mode=ParseMode.HTML,
+        )
+
+    async def cmd_add(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not _is_authorized(update, config):
+            await _reject_unauthorized(update)
+            return
+
+        context.user_data["pending"] = {"mode": "awaiting_url"}
+        await update.message.reply_text(
+            "➕ Trimite un <b>link de căutare de pe OLX.ro</b>.\n\n"
+            "Caută pe OLX ce te interesează, aplică filtrele dorite (preț, locație, rază etc.), apoi copiază link-ul.\n\n"
+            "<b>Exemplu:</b>\n"
+            "<code>https://www.olx.ro/oferte/q-dji-osmo-360/</code>\n\n"
+            "<i>Trimite /cancel pentru a anula.</i>",
+            parse_mode=ParseMode.HTML,
+            disable_web_page_preview=True,
+        )
+
+    async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not _is_authorized(update, config):
+            await _reject_unauthorized(update)
+            return
+        context.user_data.pop("pending", None)
+        await update.message.reply_text("❌ Operațiune anulată.")
+
+    async def cmd_list(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not _is_authorized(update, config):
+            await _reject_unauthorized(update)
+            return
+
+        context.user_data.pop("pending", None)
+        chat_id = update.effective_chat.id
+        items = db.list_filters(chat_id=chat_id)
+        if not items:
+            await update.message.reply_text(
+                "Nu ai încă niciun filtru salvat.\nFolosește /add ca să adaugi primul link de căutare OLX!"
+            )
+            return
+
+        await update.message.reply_text(
+            "<b>Legenda:</b> 🟢 Activ · ⏸ Pauză · 🚫 cuvinte excluse · ⏱ frecvență · 🔄 actualizări · 🗑 șterge\n\n"
+            f"<b>Filtre salvate ({len(items)}):</b>",
+            parse_mode=ParseMode.HTML,
+        )
+
+        for rec in items:
+            await update.message.reply_text(
+                _build_filter_summary_text(rec),
+                parse_mode=ParseMode.HTML,
+                reply_markup=_build_filter_keyboard(rec),
+                disable_web_page_preview=True,
+            )
+
+    async def cmd_check(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not _is_authorized(update, config):
+            await _reject_unauthorized(update)
+            return
+
+        chat_id = update.effective_chat.id
+        items = db.list_filters(chat_id=chat_id, only_active=True)
+        if not items:
+            await update.message.reply_text("Nu ai filtre active de verificat. Folosește /add sau /list.")
+            return
+
+        status_msg = await update.message.reply_text(f"🔄 Verific {len(items)} filtru(e) active pe OLX...")
+        total_sent = 0
+        errors = 0
+        for rec in items:
+            sent, err = await check_filter_once(context.bot, db, rec, timeout=config.request_timeout_seconds)
+            total_sent += sent
+            if err:
+                errors += 1
+            if len(items) > 1:
+                await asyncio.sleep(1.0)
+
+        summary = f"✅ Verificare finalizată: <b>{total_sent}</b> notificări noi."
+        if errors:
+            summary += f" (⚠️ {errors} erori)"
+        await status_msg.edit_text(summary, parse_mode=ParseMode.HTML)
+
+    async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not _is_authorized(update, config):
+            await _reject_unauthorized(update)
+            return
+
+        chat_id = update.effective_chat.id
+        all_filters = db.list_filters(chat_id=chat_id)
+        active_filters = [f for f in all_filters if f.active]
+        seen_count = db.count_seen_ads(chat_id=chat_id)
+        backend = "PostgreSQL (cloud)" if db.is_postgres else "SQLite (local)"
+
+        await update.message.reply_text(
+            "📊 <b>Status bot</b>\n\n"
+            f"• Filtre totale: <b>{len(all_filters)}</b> ({len(active_filters)} active)\n"
+            f"• Anunțuri memorate (istoric prețuri): <b>{seen_count}</b>\n"
+            f"• Bază de date: <code>{backend}</code>",
+            parse_mode=ParseMode.HTML,
+        )
+
+    async def cmd_clear(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not _is_authorized(update, config):
+            await _reject_unauthorized(update)
+            return
+
+        chat_id = update.effective_chat.id
+        msg_ids = db.pop_recent_sent_messages(chat_id)
+        if not msg_ids:
+            await update.message.reply_text("Nu există notificări recente (din ultimele 48h) de șters.")
+            return
+
+        deleted = 0
+        for mid in msg_ids:
+            try:
+                await context.bot.delete_message(chat_id=chat_id, message_id=mid)
+                deleted += 1
+            except TelegramError:
+                pass
+        await update.message.reply_text(f"🗑 Am șters <b>{deleted}</b> notificări recente.", parse_mode=ParseMode.HTML)
+
+    async def _handle_new_olx_url(update: Update, context: ContextTypes.DEFAULT_TYPE, raw_text: str) -> None:
+        chat_id = update.effective_chat.id
+        try:
+            original_url, fetch_url = normalize_olx_url(raw_text)
+        except InvalidOlxUrlError as exc:
+            await update.message.reply_text(f"⚠️ {exc}", parse_mode=ParseMode.HTML)
+            return
+
+        checking_msg = await update.message.reply_text("🔎 Verific link-ul pe OLX.ro...")
+        try:
+            result = await fetch_olx_search(fetch_url, timeout=config.request_timeout_seconds)
+        except OlxFetchError as exc:
+            await checking_msg.edit_text(
+                f"❌ Nu am putut valida link-ul:\n<code>{html.escape(str(exc))}</code>",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+
+        rec = db.create_filter(
+            chat_id=chat_id,
+            name=result.suggested_name,
+            original_url=original_url,
+            fetch_url=fetch_url,
+            interval_minutes=config.default_interval_minutes,
+        )
+        # Seed existing ads so the user is not flooded on first check
+        db.upsert_seen_ads(rec.id, result.ads)
+
+        context.user_data["pending"] = {
+            "mode": "awaiting_excluded",
+            "filter_id": rec.id,
+            "is_new": True,
+        }
+
+        await checking_msg.edit_text(
+            f"✅ <b>{html.escape(rec.name)}</b> — salvat!\n"
+            f"Am găsit <b>{result.total_elements}</b> anunțuri (am memorat <b>{len(result.ads)}</b> existente de pe pagina 1).\n"
+            "Vei primi notificări pentru anunțuri noi, modificări de preț și reactualizări.",
+            parse_mode=ParseMode.HTML,
+        )
+
+        await update.message.reply_text(
+            format_sample_ads_message(result.ads, limit=5),
+            parse_mode=ParseMode.HTML,
+            disable_web_page_preview=True,
+        )
+
+        await update.message.reply_text(
+            f"⏱ Alege <b>frecvența de verificare</b> pentru <b>{html.escape(rec.name)}</b> "
+            f"(implicit: <b>{_format_interval(rec.interval_minutes)}</b>):",
+            parse_mode=ParseMode.HTML,
+            reply_markup=_build_freq_keyboard(rec.id, rec.interval_minutes, back_to_card=False),
+        )
+
+        await update.message.reply_text(
+            "🚫 Opțional: trimite acum <b>cuvinte excluse</b> separate prin virgulă "
+            "(ex: <code>amanet, husa, sticla, defect</code>):",
+            parse_mode=ParseMode.HTML,
+            reply_markup=InlineKeyboardMarkup(
+                [[InlineKeyboardButton("⏭ Sari peste (fără cuvinte excluse)", callback_data=f"skipexcl:{rec.id}")]]
+            ),
+        )
+
+    async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not _is_authorized(update, config):
+            await _reject_unauthorized(update)
+            return
+
+        text = (update.message.text or "").strip()
+        if not text:
+            return
+
+        pending: dict[str, Any] | None = context.user_data.get("pending")
+
+        # Allow pasting an OLX link directly even without typing /add first!
+        if (pending and pending.get("mode") == "awaiting_url") or (
+            not pending and ("olx.ro/" in text.lower())
+        ):
+            context.user_data.pop("pending", None)
+            await _handle_new_olx_url(update, context, text)
+            return
+
+        if pending and pending.get("mode") == "awaiting_excluded":
+            filter_id = int(pending["filter_id"])
+            rec = db.get_filter(filter_id)
+            context.user_data.pop("pending", None)
+            if not rec or rec.chat_id != update.effective_chat.id:
+                await update.message.reply_text("⚠️ Filtrul nu mai există.")
+                return
+
+            words = parse_excluded_words(text)
+            csv_val = ", ".join(words)
+            db.update_filter(rec.id, excluded_words=csv_val)
+            updated = db.get_filter(rec.id)
+            assert updated is not None
+
+            await update.message.reply_text(
+                f"🚫 Cuvinte excluse salvate pentru <b>{html.escape(updated.name)}</b>:\n"
+                f"<code>{html.escape(csv_val) if csv_val else 'niciunul'}</code>",
+                parse_mode=ParseMode.HTML,
+                reply_markup=_build_filter_keyboard(updated),
+            )
+            return
+
+        await update.message.reply_text(
+            "Trimite un link de căutare de pe <b>olx.ro</b> sau folosește /add și /list.",
+            parse_mode=ParseMode.HTML,
+        )
+
+    async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not _is_authorized(update, config):
+            await _reject_unauthorized(update)
+            return
+
+        query = update.callback_query
+        if not query or not query.data:
+            return
+        await query.answer()
+
+        chat_id = update.effective_chat.id
+        parts = query.data.split(":")
+        action = parts[0]
+
+        if action == "skipexcl":
+            context.user_data.pop("pending", None)
+            await query.edit_message_text("✅ Gata! Filtrul este activ și rulează în fundal. Folosește /list pentru gestionare.")
+            return
+
+        if len(parts) < 2 or not parts[1].isdigit():
+            return
+        filter_id = int(parts[1])
+        rec = db.get_filter(filter_id)
+        if not rec or rec.chat_id != chat_id:
+            await query.edit_message_text("⚠️ Filtrul nu mai există.")
+            return
+
+        if action == "card":
+            await query.edit_message_text(
+                _build_filter_summary_text(rec),
+                parse_mode=ParseMode.HTML,
+                reply_markup=_build_filter_keyboard(rec),
+                disable_web_page_preview=True,
+            )
+
+        elif action == "freqmenu":
+            await query.edit_message_text(
+                f"⏱ Alege frecvența pentru <b>{html.escape(rec.name)}</b>:",
+                parse_mode=ParseMode.HTML,
+                reply_markup=_build_freq_keyboard(rec.id, rec.interval_minutes, back_to_card=True),
+            )
+
+        elif action == "setfreq" and len(parts) >= 4:
+            mins = max(config.min_interval_minutes, int(parts[2]))
+            back_to_card = parts[3] == "1"
+            db.update_filter(rec.id, interval_minutes=mins)
+            updated = db.get_filter(rec.id)
+            assert updated is not None
+            if back_to_card:
+                await query.edit_message_text(
+                    _build_filter_summary_text(updated),
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=_build_filter_keyboard(updated),
+                    disable_web_page_preview=True,
+                )
+            else:
+                await query.edit_message_text(
+                    f"⏱ <b>{html.escape(updated.name)}</b> — frecvență setată la <b>{_format_interval(mins)}</b>",
+                    parse_mode=ParseMode.HTML,
+                )
+
+        elif action == "excl":
+            context.user_data["pending"] = {
+                "mode": "awaiting_excluded",
+                "filter_id": rec.id,
+                "is_new": False,
+            }
+            current = rec.excluded_words.strip() or "niciunul"
+            await query.edit_message_text(
+                f"🚫 <b>Cuvinte excluse</b> pentru <b>{html.escape(rec.name)}</b>\n"
+                f"Actual: <code>{html.escape(current)}</code>\n\n"
+                "Trimite noua listă de cuvinte separate prin virgulă (ex: <code>amanet, defect, husa</code>):",
+                parse_mode=ParseMode.HTML,
+                reply_markup=InlineKeyboardMarkup(
+                    [
+                        [InlineKeyboardButton("🧹 Șterge toate cuvintele excluse", callback_data=f"clearexcl:{rec.id}")],
+                        [InlineKeyboardButton("← Înapoi", callback_data=f"card:{rec.id}")],
+                    ]
+                ),
+            )
+
+        elif action == "clearexcl":
+            context.user_data.pop("pending", None)
+            db.update_filter(rec.id, excluded_words="")
+            updated = db.get_filter(rec.id)
+            assert updated is not None
+            await query.edit_message_text(
+                _build_filter_summary_text(updated),
+                parse_mode=ParseMode.HTML,
+                reply_markup=_build_filter_keyboard(updated),
+                disable_web_page_preview=True,
+            )
+
+        elif action == "togupd":
+            db.update_filter(rec.id, notify_updates=not rec.notify_updates)
+            updated = db.get_filter(rec.id)
+            assert updated is not None
+            await query.edit_message_text(
+                _build_filter_summary_text(updated),
+                parse_mode=ParseMode.HTML,
+                reply_markup=_build_filter_keyboard(updated),
+                disable_web_page_preview=True,
+            )
+
+        elif action == "toggle":
+            db.update_filter(rec.id, active=not rec.active)
+            updated = db.get_filter(rec.id)
+            assert updated is not None
+            await query.edit_message_text(
+                _build_filter_summary_text(updated),
+                parse_mode=ParseMode.HTML,
+                reply_markup=_build_filter_keyboard(updated),
+                disable_web_page_preview=True,
+            )
+
+        elif action == "check":
+            await query.edit_message_text(
+                f"🔎 Verific <b>{html.escape(rec.name)}</b> pe OLX...",
+                parse_mode=ParseMode.HTML,
+            )
+            sent, err = await check_filter_once(context.bot, db, rec, timeout=config.request_timeout_seconds)
+            updated = db.get_filter(rec.id)
+            assert updated is not None
+            note = f"⚠️ Eroare: {html.escape(err)}" if err else f"✅ Verificat acum ({sent} notificări noi)."
+            await query.edit_message_text(
+                f"{note}\n\n{_build_filter_summary_text(updated)}",
+                parse_mode=ParseMode.HTML,
+                reply_markup=_build_filter_keyboard(updated),
+                disable_web_page_preview=True,
+            )
+
+        elif action == "delask":
+            await query.edit_message_text(
+                f"🗑 Sigur vrei să ștergi filtrul <b>{html.escape(rec.name)}</b>?",
+                parse_mode=ParseMode.HTML,
+                reply_markup=InlineKeyboardMarkup(
+                    [
+                        [
+                            InlineKeyboardButton("✅ Da, șterge", callback_data=f"delok:{rec.id}"),
+                            InlineKeyboardButton("❌ Anulează", callback_data=f"card:{rec.id}"),
+                        ]
+                    ]
+                ),
+            )
+
+        elif action == "delok":
+            db.delete_filter(rec.id, chat_id=chat_id)
+            await query.edit_message_text(
+                f"🗑 Filtrul <b>{html.escape(rec.name)}</b> a fost șters.",
+                parse_mode=ParseMode.HTML,
+            )
+
+    app.add_handler(CommandHandler("start", cmd_start))
+    app.add_handler(CommandHandler("help", cmd_help))
+    app.add_handler(CommandHandler("add", cmd_add))
+    app.add_handler(CommandHandler("cancel", cmd_cancel))
+    app.add_handler(CommandHandler("list", cmd_list))
+    app.add_handler(CommandHandler("check", cmd_check))
+    app.add_handler(CommandHandler("stats", cmd_stats))
+    app.add_handler(CommandHandler("clear", cmd_clear))
+    app.add_handler(CallbackQueryHandler(handle_callback))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
