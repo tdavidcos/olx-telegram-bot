@@ -11,6 +11,8 @@ from monitor import detect_changes, format_event_message, format_sample_ads_mess
 from olx import (
     InvalidOlxUrlError,
     OlxAd,
+    _extract_photos,
+    clean_description_snippet,
     matches_excluded_word,
     normalize_olx_url,
 )
@@ -71,6 +73,30 @@ class TestOlxUrlAndFilters(unittest.TestCase):
         self.assertEqual(matches_excluded_word(ad, "defect, husa, sticla"), "husa")
         self.assertEqual(matches_excluded_word(ad, "amanet"), "amanet")
         self.assertIsNone(matches_excluded_word(ad, "defect, spart"))
+
+    def test_clean_description_and_multi_photos(self) -> None:
+        raw_desc = "Amplificator Pioneer<br />\r\nStare <b>impecabila</b> &amp; garantie. " + ("word " * 80)
+        snippet = clean_description_snippet(raw_desc, max_chars=120)
+        self.assertNotIn("<br", snippet)
+        self.assertNotIn("<b>", snippet)
+        self.assertIn("& garantie", snippet)
+        self.assertTrue(snippet.endswith("…"))
+        self.assertLessEqual(len(snippet), 120)
+
+        raw_ad = {
+            "photosSet": [
+                "https://cdn.olx.ro/1/image;s=389x272 1x,https://cdn.olx.ro/1/image;s=1000x700 3x",
+                "https://cdn.olx.ro/2/image;s=389x272 1x,https://cdn.olx.ro/2/image;s=1000x700 3x",
+            ],
+            "photos": [
+                "https://cdn.olx.ro/1/image;s=3000x4000",
+                "https://cdn.olx.ro/2/image;s=3000x4000",
+                "https://cdn.olx.ro/3/image;s=3000x4000",
+            ],
+        }
+        photos = _extract_photos(raw_ad, limit=8)
+        self.assertEqual(len(photos), 3)
+        self.assertTrue(all(";s=1000x700" in p for p in photos))
 
 
 class TestChangeDetectionAndDb(unittest.TestCase):
@@ -149,10 +175,13 @@ class TestChangeDetectionAndDb(unittest.TestCase):
         msg3 = format_event_message(by_id[3], self.filter_rec)
         self.assertIn("Anunț reactualizat", msg3)
 
-        # Verify brand new ad
+        # Verify brand new ad includes description snippet and fits Telegram 1024-char caption limit
         self.assertEqual(by_id[4].kind, "new")
-        msg4 = format_event_message(by_id[4], self.filter_rec)
+        msg4 = format_event_message(by_id[4], self.filter_rec, include_inline_link=True)
         self.assertIn("Anunț nou", msg4)
+        self.assertIn("Stare foarte bună", msg4)
+        self.assertIn("Deschide anunțul pe OLX", msg4)
+        self.assertLessEqual(len(msg4), 1024)
 
         # Verify DB update prevents re-alerting on identical subsequent poll
         self.db.upsert_seen_ads(self.filter_rec.id, to_upsert)

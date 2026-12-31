@@ -9,14 +9,16 @@ import time
 from dataclasses import dataclass
 from typing import Literal
 
-from telegram import Bot, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram import Bot, InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto
 from telegram.constants import ParseMode
 from telegram.error import TelegramError
 
 from db import Database, FilterRecord, SeenAdRecord
 from olx import (
+    MAX_PHOTOS_PER_AD,
     OlxAd,
     OlxFetchError,
+    clean_description_snippet,
     fetch_olx_search,
     matches_excluded_word,
     parse_iso_timestamp,
@@ -24,7 +26,7 @@ from olx import (
 
 logger = logging.getLogger(__name__)
 
-EventKind = Literal["new", "price_down", "price_up", "price_changed", "refreshed"]
+EventKind = Literal["new", "price_down", "price_up", "price_changed", "refreshed", "sample"]
 
 
 @dataclass
@@ -36,6 +38,8 @@ class AdEvent:
     price_diff: float | None = None
     price_diff_pct: float | None = None
     also_refreshed: bool = False
+    sample_index: int | None = None
+    sample_total: int | None = None
 
 
 def _norm_price_text(text: str) -> str:
@@ -138,8 +142,12 @@ def _format_ro_datetime(iso_ts: str) -> str:
     return dt.strftime("%d.%m.%Y %H:%M")
 
 
-def format_event_message(event: AdEvent, filter_rec: FilterRecord) -> str:
-    """Format an HTML Telegram message/caption for a new, price-changed, or refreshed ad."""
+def format_event_message(
+    event: AdEvent,
+    filter_rec: FilterRecord,
+    include_inline_link: bool = False,
+) -> str:
+    """Format an HTML Telegram message/caption for a new, price-changed, refreshed, or sample ad."""
     ad = event.ad
     title = html.escape(ad.title)
     location = html.escape(ad.location)
@@ -148,7 +156,11 @@ def format_event_message(event: AdEvent, filter_rec: FilterRecord) -> str:
     neg_tag = " (negociabil)" if ad.negotiable else ""
     promo_tag = " • ⭐ Promovat" if ad.is_promoted else ""
 
-    if event.kind == "new":
+    if event.kind == "sample":
+        idx_str = f" {event.sample_index}/{event.sample_total}" if event.sample_index and event.sample_total else ""
+        header = f"📌 <b>Exemplu din căutare{idx_str}</b>{promo_tag}"
+        price_line = f"💰 <b>Preț:</b> {price_now}{neg_tag}"
+    elif event.kind == "new":
         header = f"🆕 <b>Anunț nou</b>{promo_tag}"
         price_line = f"💰 <b>Preț:</b> {price_now}{neg_tag}"
     elif event.kind == "price_down":
@@ -182,7 +194,7 @@ def format_event_message(event: AdEvent, filter_rec: FilterRecord) -> str:
         header = f"🔄 <b>Anunț reactualizat</b>{promo_tag}"
         price_line = f"💰 <b>Preț:</b> {price_now}{neg_tag} <i>(nemodificat)</i>"
 
-    lines = [
+    base_lines = [
         header,
         "",
         f"<b>{title}</b>",
@@ -190,31 +202,48 @@ def format_event_message(event: AdEvent, filter_rec: FilterRecord) -> str:
         f"📍 {location}",
     ]
 
-    if event.kind == "new":
-        lines.append(f"🕒 Publicat: {_format_ro_datetime(ad.created_time)}")
+    if event.kind in ("new", "sample"):
+        base_lines.append(f"🕒 Publicat: {_format_ro_datetime(ad.created_time)}")
     else:
-        lines.append(
+        base_lines.append(
             f"🕒 Actualizat: {_format_ro_datetime(ad.last_refresh_time)} "
             f"(creat: {_format_ro_datetime(ad.created_time)})"
         )
 
-    lines.append(f"🔍 Filtru: <i>{filter_name}</i>")
-    text = "\n".join(lines)
-    # Telegram photo caption limit is 1024 characters
-    if len(text) > 1000:
-        text = text[:997] + "..."
+    footer_lines = [f"🔍 Filtru: <i>{filter_name}</i>"]
+    if include_inline_link and ad.url:
+        safe_url = html.escape(ad.url, quote=True)
+        footer_lines.append(f'🔗 <a href="{safe_url}">Deschide anunțul pe OLX</a>')
+
+    # Dynamically fit description snippet so the total HTML caption stays safely under Telegram's 1024-char limit
+    without_desc = "\n".join(base_lines + footer_lines)
+    available_for_desc = 980 - len(without_desc)
+    desc_lines: list[str] = []
+    if available_for_desc >= 40 and ad.description:
+        snippet = clean_description_snippet(ad.description, max_chars=min(240, available_for_desc - 16))
+        if snippet:
+            desc_lines = ["", f"📝 <i>{html.escape(snippet)}</i>"]
+
+    text = "\n".join(base_lines + desc_lines + [""] + footer_lines)
+    if len(text) > 1020:
+        # Safety fallback if title + URL are extraordinarily long
+        text = "\n".join(base_lines + footer_lines)[:1017] + "..."
     return text
 
 
+def pick_sample_ads(ads: list[OlxAd], limit: int = 4) -> list[OlxAd]:
+    """Select up to `limit` representative existing ads (non-promoted first)."""
+    non_promoted = [a for a in ads if not a.is_promoted]
+    promoted = [a for a in ads if a.is_promoted]
+    return (non_promoted + promoted)[:limit]
+
+
 def format_sample_ads_message(ads: list[OlxAd], limit: int = 5) -> str:
-    """Format a compact preview of up to `limit` existing ads (non-promoted first)."""
+    """Format a compact text summary of up to `limit` existing ads (non-promoted first)."""
     if not ads:
         return "ℹ️ Momentan nu există anunțuri pe această căutare — te anunț imediat ce apare primul!"
 
-    non_promoted = [a for a in ads if not a.is_promoted]
-    promoted = [a for a in ads if a.is_promoted]
-    sample = (non_promoted + promoted)[:limit]
-
+    sample = pick_sample_ads(ads, limit=limit)
     lines = [f"📋 <b>Exemple din căutare (primele {len(sample)} anunțuri existente):</b>", ""]
     for idx, ad in enumerate(sample, start=1):
         title = html.escape(ad.title[:90] + ("..." if len(ad.title) > 90 else ""))
@@ -239,18 +268,44 @@ async def send_event_notification(
     filter_rec: FilterRecord,
     event: AdEvent,
 ) -> None:
-    """Send a single ad notification to Telegram (with photo if available)."""
-    caption = format_event_message(event, filter_rec)
+    """Send a separate Telegram message/album for one ad (all photos + description snippet)."""
+    photo_urls = list(event.ad.photos[:MAX_PHOTOS_PER_AD])
+    if not photo_urls and event.ad.photo_url:
+        photo_urls = [event.ad.photo_url]
+
+    # Case 1: 2+ photos -> send as a Telegram photo album with clickable link in caption
+    if len(photo_urls) >= 2:
+        album_caption = format_event_message(event, filter_rec, include_inline_link=True)
+        media = [
+            InputMediaPhoto(media=u, caption=album_caption, parse_mode=ParseMode.HTML)
+            if idx == 0
+            else InputMediaPhoto(media=u)
+            for idx, u in enumerate(photo_urls)
+        ]
+        try:
+            msgs = await bot.send_media_group(chat_id=filter_rec.chat_id, media=media)
+            for m in msgs:
+                db.record_sent_message(filter_rec.chat_id, m.message_id)
+            return
+        except TelegramError as exc:
+            logger.debug(
+                "send_media_group failed for ad %s (%s), falling back to single photo.",
+                event.ad.ad_id,
+                exc,
+            )
+
+    # Case 2: 1 photo (or fallback from album) -> send_photo with inline button
+    caption = format_event_message(event, filter_rec, include_inline_link=False)
     keyboard = InlineKeyboardMarkup(
         [[InlineKeyboardButton("🔗 Deschide anunțul pe OLX", url=event.ad.url)]]
     )
 
     msg = None
-    if event.ad.photo_url:
+    if photo_urls:
         try:
             msg = await bot.send_photo(
                 chat_id=filter_rec.chat_id,
-                photo=event.ad.photo_url,
+                photo=photo_urls[0],
                 caption=caption,
                 parse_mode=ParseMode.HTML,
                 reply_markup=keyboard,
@@ -258,6 +313,7 @@ async def send_event_notification(
         except TelegramError as exc:
             logger.debug("send_photo failed for ad %s (%s), falling back to text.", event.ad.ad_id, exc)
 
+    # Case 3: no photos or photo fetch failed -> text message with inline button
     if msg is None:
         msg = await bot.send_message(
             chat_id=filter_rec.chat_id,
@@ -268,6 +324,36 @@ async def send_event_notification(
         )
 
     db.record_sent_message(filter_rec.chat_id, msg.message_id)
+
+
+async def send_sample_ads(
+    bot: Bot,
+    db: Database,
+    filter_rec: FilterRecord,
+    ads: list[OlxAd],
+    limit: int = 4,
+) -> int:
+    """Send up to `limit` existing ads as individual rich sample messages (with photos + description)."""
+    sample = pick_sample_ads(ads, limit=limit)
+    if not sample:
+        await bot.send_message(
+            chat_id=filter_rec.chat_id,
+            text="ℹ️ Momentan nu există anunțuri pe această căutare — te anunț imediat ce apare primul!",
+        )
+        return 0
+
+    sent = 0
+    total = len(sample)
+    for idx, ad in enumerate(sample, start=1):
+        event = AdEvent(kind="sample", ad=ad, sample_index=idx, sample_total=total)
+        try:
+            await send_event_notification(bot, db, filter_rec, event)
+            sent += 1
+            if idx < total:
+                await asyncio.sleep(0.45)
+        except TelegramError as exc:
+            logger.warning("Failed to send sample ad %s: %s", ad.ad_id, exc)
+    return sent
 
 
 async def check_filter_once(

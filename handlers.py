@@ -22,7 +22,7 @@ from telegram.ext import (
 
 from config import Config
 from db import Database, FilterRecord
-from monitor import check_filter_once, format_sample_ads_message
+from monitor import check_filter_once, send_sample_ads
 from olx import (
     InvalidOlxUrlError,
     OlxFetchError,
@@ -326,15 +326,11 @@ def register_handlers(app: Application, db: Database, config: Config) -> None:
         await checking_msg.edit_text(
             f"✅ <b>{html.escape(rec.name)}</b> — salvat!\n"
             f"Am găsit <b>{result.total_elements}</b> anunțuri (am memorat <b>{len(result.ads)}</b> existente de pe pagina 1).\n"
-            "Vei primi notificări pentru anunțuri noi, modificări de preț și reactualizări.",
+            "Îți trimit mai jos 4 anunțuri exemplu cu poze și descriere, apoi primești notificări pentru fiecare anunț nou, modificare de preț sau reactualizare.",
             parse_mode=ParseMode.HTML,
         )
 
-        await update.message.reply_text(
-            format_sample_ads_message(result.ads, limit=5),
-            parse_mode=ParseMode.HTML,
-            disable_web_page_preview=True,
-        )
+        await send_sample_ads(context.bot, db, rec, result.ads, limit=4)
 
         await update.message.reply_text(
             f"⏱ Alege <b>frecvența de verificare</b> pentru <b>{html.escape(rec.name)}</b> "

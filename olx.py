@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import html as html_lib
 import json
 import re
 import unicodedata
@@ -14,7 +15,10 @@ import httpx
 
 ALLOWED_HOSTS = {"olx.ro", "www.olx.ro", "m.olx.ro"}
 URL_REGEX = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
-PRERENDERED_MARKER_REGEX = re.compile(r'window\.__PRERENDERED_STATE__\s*=\s*"')
+MAX_PHOTOS_PER_AD = 8
+PHOTO_SIZE_REGEX = re.compile(r";s=(\d+)x(\d+)")
+HTML_BR_REGEX = re.compile(r"<\s*(?:br\s*/?|/p|/div)\s*>", re.IGNORECASE)
+HTML_TAG_REGEX = re.compile(r"<[^>]+>")
 
 TRACKING_PARAMS = {
     "utm_source",
@@ -56,6 +60,9 @@ class OlxFetchError(OlxError):
         self.status_code = status_code
 
 
+PRERENDERED_MARKER_REGEX = re.compile(r'window\.__PRERENDERED_STATE__\s*=\s*"')
+
+
 @dataclass
 class OlxAd:
     ad_id: int
@@ -71,6 +78,7 @@ class OlxAd:
     is_promoted: bool
     photo_url: str | None
     description: str = ""
+    photos: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -240,6 +248,73 @@ def _parse_price(raw_price: dict[str, Any] | None) -> tuple[str, float | None, s
     return display, value, str(currency) if currency else None, negotiable
 
 
+def clean_description_snippet(raw_desc: str, max_chars: int = 240) -> str:
+    """Strip OLX HTML tags (<br /> etc.), normalize whitespace, and truncate cleanly."""
+    if not raw_desc:
+        return ""
+    text = HTML_BR_REGEX.sub(" ", raw_desc)
+    text = HTML_TAG_REGEX.sub("", text)
+    text = html_lib.unescape(text)
+    text = " ".join(text.split()).strip()
+    if len(text) <= max_chars:
+        return text
+    cut = text[: max_chars - 1].rsplit(" ", 1)[0].rstrip(" ,;:-")
+    if len(cut) < max_chars // 2:
+        cut = text[: max_chars - 1].rstrip()
+    return f"{cut}…"
+
+
+def _optimize_photo_url(url: str) -> str:
+    """Ensure OLX CDN image dimensions stay within fast Telegram-friendly limits."""
+    def _cap(match: re.Match[str]) -> str:
+        w, h = int(match.group(1)), int(match.group(2))
+        if max(w, h) > 1600:
+            return ";s=1000x700"
+        return match.group(0)
+
+    return PHOTO_SIZE_REGEX.sub(_cap, url.strip())
+
+
+def _extract_photos(raw: dict[str, Any], limit: int = MAX_PHOTOS_PER_AD) -> list[str]:
+    """Extract all listing photo URLs (preferring crisp 1000x700 srcset entries)."""
+    urls: list[str] = []
+    seen: set[str] = set()
+
+    def _add(u: str) -> None:
+        if not u or not u.startswith("http"):
+            return
+        opt = _optimize_photo_url(u)
+        # Deduplicate by base image ID (before ';s=WxH') so photosSet and photos never duplicate the same photo
+        dedup_key = opt.split(";", 1)[0]
+        if dedup_key not in seen:
+            seen.add(dedup_key)
+            urls.append(opt)
+
+    photos_set = raw.get("photosSet")
+    if isinstance(photos_set, list) and photos_set:
+        for entry in photos_set:
+            if not isinstance(entry, str):
+                continue
+            # Format: "https://.../image;s=389x272 1x,https://.../image;s=1000x700 3x"
+            candidates = [part.strip().split()[0] for part in entry.split(",") if part.strip()]
+            if candidates:
+                _add(candidates[-1])
+            if len(urls) >= limit:
+                return urls
+
+    raw_photos = raw.get("photos")
+    if isinstance(raw_photos, list):
+        for item in raw_photos:
+            if isinstance(item, str):
+                _add(item)
+            elif isinstance(item, dict) and item.get("link"):
+                _add(str(item["link"]).replace("{width}", "1000").replace("{height}", "700"))
+            if len(urls) >= limit:
+                break
+
+    return urls
+
+
 def _parse_ad(raw: dict[str, Any]) -> OlxAd | None:
     ad_id = raw.get("id")
     if ad_id is None:
@@ -263,14 +338,7 @@ def _parse_ad(raw: dict[str, Any]) -> OlxAd | None:
         or "România"
     ).strip()
 
-    photos = raw.get("photos") or []
-    photo_url: str | None = None
-    if isinstance(photos, list) and photos:
-        first_photo = photos[0]
-        if isinstance(first_photo, str) and first_photo.startswith("http"):
-            photo_url = first_photo
-        elif isinstance(first_photo, dict) and first_photo.get("link"):
-            photo_url = str(first_photo["link"]).replace("{width}", "800").replace("{height}", "600")
+    photo_urls = _extract_photos(raw)
 
     return OlxAd(
         ad_id=ad_id_int,
@@ -284,8 +352,9 @@ def _parse_ad(raw: dict[str, Any]) -> OlxAd | None:
         created_time=str(raw.get("createdTime") or ""),
         last_refresh_time=str(raw.get("lastRefreshTime") or ""),
         is_promoted=bool(raw.get("isPromoted") or (raw.get("promotion") or {}).get("top_ad")),
-        photo_url=photo_url,
+        photo_url=photo_urls[0] if photo_urls else None,
         description=str(raw.get("description") or ""),
+        photos=photo_urls,
     )
 
 
