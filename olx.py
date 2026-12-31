@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import html as html_lib
 import json
+import os
 import re
 import unicodedata
 from dataclasses import dataclass, field
@@ -12,6 +13,7 @@ from typing import Any
 from urllib.parse import parse_qsl, unquote, urlencode, urlparse, urlunparse
 
 import httpx
+from httpx_socks import AsyncProxyTransport
 
 ALLOWED_HOSTS = {"olx.ro", "www.olx.ro", "m.olx.ro"}
 URL_REGEX = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
@@ -415,11 +417,15 @@ def parse_iso_timestamp(ts: str) -> datetime | None:
 
 async def fetch_olx_search(fetch_url: str, timeout: int = 25) -> OlxSearchResult:
     """Fetch an OLX.ro search page asynchronously and return parsed results."""
+    proxy_url = os.getenv("OLX_PROXY", "").strip()
+    transport = AsyncProxyTransport.from_url(proxy_url) if proxy_url else None
+
     try:
         async with httpx.AsyncClient(
             headers=DEFAULT_HEADERS,
             follow_redirects=True,
             timeout=httpx.Timeout(timeout),
+            transport=transport,
         ) as client:
             resp = await client.get(fetch_url)
     except httpx.TimeoutException as exc:
