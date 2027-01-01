@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 import time
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Iterator
 
 from olx import OlxAd
@@ -22,6 +23,7 @@ class FilterRecord:
     excluded_words: str
     notify_updates: bool
     ignore_promoted: bool
+    only_private: bool
     active: bool
     last_checked_at: float
     last_error: str
@@ -37,11 +39,15 @@ class SeenAdRecord:
     price_value: float | None
     price_currency: str | None
     price_display: str
+    initial_price_value: float | None
+    initial_price_currency: str | None
+    initial_price_display: str
     last_refresh_time: str
     created_time: str
     url: str
     first_seen_at: float
     updated_at: float
+    photos: list[str] = field(default_factory=list)
 
 
 class Database:
@@ -103,6 +109,7 @@ class Database:
                     excluded_words TEXT NOT NULL DEFAULT '',
                     notify_updates INTEGER NOT NULL DEFAULT 1,
                     ignore_promoted INTEGER NOT NULL DEFAULT 0,
+                    only_private INTEGER NOT NULL DEFAULT 0,
                     active INTEGER NOT NULL DEFAULT 1,
                     last_checked_at DOUBLE PRECISION NOT NULL DEFAULT 0,
                     last_error TEXT NOT NULL DEFAULT '',
@@ -120,6 +127,10 @@ class Database:
                     price_value DOUBLE PRECISION,
                     price_currency TEXT,
                     price_display TEXT NOT NULL,
+                    initial_price_value DOUBLE PRECISION,
+                    initial_price_currency TEXT,
+                    initial_price_display TEXT NOT NULL DEFAULT '',
+                    photos_json TEXT NOT NULL DEFAULT '[]',
                     last_refresh_time TEXT NOT NULL DEFAULT '',
                     created_time TEXT NOT NULL DEFAULT '',
                     url TEXT NOT NULL DEFAULT '',
@@ -140,11 +151,55 @@ class Database:
                 """
             )
             cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS related_messages (
+                    chat_id BIGINT NOT NULL,
+                    parent_message_id BIGINT NOT NULL,
+                    child_message_id BIGINT NOT NULL,
+                    PRIMARY KEY (chat_id, parent_message_id, child_message_id)
+                )
+                """
+            )
+            self._apply_migrations(cur)
+            cur.execute(
                 "CREATE INDEX IF NOT EXISTS idx_filters_chat_id ON filters (chat_id)"
             )
             cur.execute(
                 "CREATE INDEX IF NOT EXISTS idx_seen_ads_filter_updated ON seen_ads (filter_id, updated_at)"
             )
+
+    def _apply_migrations(self, cur: Any) -> None:
+        """Safely add new columns to existing SQLite or PostgreSQL databases."""
+        migrations = [
+            ("filters", "only_private", "INTEGER NOT NULL DEFAULT 0"),
+            ("seen_ads", "initial_price_value", "DOUBLE PRECISION"),
+            ("seen_ads", "initial_price_currency", "TEXT"),
+            ("seen_ads", "initial_price_display", "TEXT NOT NULL DEFAULT ''"),
+            ("seen_ads", "photos_json", "TEXT NOT NULL DEFAULT '[]'"),
+        ]
+        if self.is_postgres:
+            for table, col, col_def in migrations:
+                cur.execute(f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {col} {col_def}")
+        else:
+            existing_cols: dict[str, set[str]] = {}
+            for table, col, col_def in migrations:
+                if table not in existing_cols:
+                    cur.execute(f"PRAGMA table_info({table})")
+                    existing_cols[table] = {str(r["name"]) for r in cur.fetchall()}
+                if col not in existing_cols[table]:
+                    cur.execute(f"ALTER TABLE {table} ADD COLUMN {col} {col_def}")
+                    existing_cols[table].add(col)
+
+        # Backfill initial price baseline for pre-existing seen_ads rows
+        cur.execute(
+            """
+            UPDATE seen_ads
+            SET initial_price_value = price_value,
+                initial_price_currency = price_currency,
+                initial_price_display = price_display
+            WHERE initial_price_display = '' AND price_display != ''
+            """
+        )
 
     @staticmethod
     def _row_to_filter(row: Any) -> FilterRecord:
@@ -159,6 +214,7 @@ class Database:
             excluded_words=str(d["excluded_words"] or ""),
             notify_updates=bool(d["notify_updates"]),
             ignore_promoted=bool(d["ignore_promoted"]),
+            only_private=bool(d.get("only_private", 0)),
             active=bool(d["active"]),
             last_checked_at=float(d["last_checked_at"] or 0),
             last_error=str(d["last_error"] or ""),
@@ -169,6 +225,13 @@ class Database:
     @staticmethod
     def _row_to_seen_ad(row: Any) -> SeenAdRecord:
         d = dict(row)
+        raw_photos = d.get("photos_json") or "[]"
+        try:
+            photos = json.loads(raw_photos)
+            if not isinstance(photos, list):
+                photos = []
+        except Exception:
+            photos = []
         return SeenAdRecord(
             filter_id=int(d["filter_id"]),
             ad_id=int(d["ad_id"]),
@@ -176,11 +239,19 @@ class Database:
             price_value=float(d["price_value"]) if d["price_value"] is not None else None,
             price_currency=str(d["price_currency"]) if d["price_currency"] is not None else None,
             price_display=str(d["price_display"] or ""),
+            initial_price_value=(
+                float(d["initial_price_value"]) if d.get("initial_price_value") is not None else None
+            ),
+            initial_price_currency=(
+                str(d["initial_price_currency"]) if d.get("initial_price_currency") is not None else None
+            ),
+            initial_price_display=str(d.get("initial_price_display") or ""),
             last_refresh_time=str(d["last_refresh_time"] or ""),
             created_time=str(d["created_time"] or ""),
             url=str(d["url"] or ""),
             first_seen_at=float(d["first_seen_at"] or 0),
             updated_at=float(d["updated_at"] or 0),
+            photos=[str(u) for u in photos if isinstance(u, str)],
         )
 
     def create_filter(
@@ -252,6 +323,7 @@ class Database:
             "excluded_words",
             "notify_updates",
             "ignore_promoted",
+            "only_private",
             "active",
             "last_checked_at",
             "last_error",
@@ -260,7 +332,7 @@ class Database:
         updates = {k: v for k, v in fields.items() if k in allowed}
         if not updates:
             return
-        for bool_key in ("notify_updates", "ignore_promoted", "active"):
+        for bool_key in ("notify_updates", "ignore_promoted", "only_private", "active"):
             if bool_key in updates:
                 updates[bool_key] = 1 if updates[bool_key] else 0
         set_clause = ", ".join(f"{k} = ?" for k in updates)
@@ -281,6 +353,16 @@ class Database:
                 cur.execute(self._sql("DELETE FROM filters WHERE id = ?"), (filter_id,))
             return cur.rowcount > 0
 
+    def get_seen_ad(self, filter_id: int, ad_id: int) -> SeenAdRecord | None:
+        with self._conn() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                self._sql("SELECT * FROM seen_ads WHERE filter_id = ? AND ad_id = ?"),
+                (filter_id, ad_id),
+            )
+            row = cur.fetchone()
+            return self._row_to_seen_ad(row) if row else None
+
     def get_seen_ads_map(self, filter_id: int) -> dict[int, SeenAdRecord]:
         with self._conn() as conn:
             cur = conn.cursor()
@@ -295,13 +377,21 @@ class Database:
             """
             INSERT INTO seen_ads
                 (filter_id, ad_id, title, price_value, price_currency, price_display,
-                 last_refresh_time, created_time, url, first_seen_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 initial_price_value, initial_price_currency, initial_price_display,
+                 photos_json, last_refresh_time, created_time, url, first_seen_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT (filter_id, ad_id) DO UPDATE SET
                 title = EXCLUDED.title,
                 price_value = EXCLUDED.price_value,
                 price_currency = EXCLUDED.price_currency,
                 price_display = EXCLUDED.price_display,
+                initial_price_value = COALESCE(seen_ads.initial_price_value, EXCLUDED.initial_price_value),
+                initial_price_currency = COALESCE(seen_ads.initial_price_currency, EXCLUDED.initial_price_currency),
+                initial_price_display = CASE
+                    WHEN seen_ads.initial_price_display = '' THEN EXCLUDED.initial_price_display
+                    ELSE seen_ads.initial_price_display
+                END,
+                photos_json = EXCLUDED.photos_json,
                 last_refresh_time = EXCLUDED.last_refresh_time,
                 created_time = EXCLUDED.created_time,
                 url = EXCLUDED.url,
@@ -316,6 +406,10 @@ class Database:
                 ad.price_value,
                 ad.price_currency,
                 ad.price_display,
+                ad.price_value,
+                ad.price_currency,
+                ad.price_display,
+                json.dumps(ad.photos or ([ad.photo_url] if ad.photo_url else [])),
                 ad.last_refresh_time,
                 ad.created_time,
                 ad.url,
@@ -395,4 +489,36 @@ class Database:
             )
             ids = [int(r["message_id"]) for r in cur.fetchall()]
             cur.execute(self._sql("DELETE FROM sent_messages WHERE chat_id = ?"), (chat_id,))
+            return ids
+
+    def link_related_messages(self, chat_id: int, parent_message_id: int, child_message_ids: list[int]) -> None:
+        if not child_message_ids:
+            return
+        with self._conn() as conn:
+            cur = conn.cursor()
+            cur.executemany(
+                self._sql(
+                    """
+                    INSERT INTO related_messages (chat_id, parent_message_id, child_message_id)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT (chat_id, parent_message_id, child_message_id) DO NOTHING
+                    """
+                ),
+                [(chat_id, parent_message_id, cid) for cid in child_message_ids],
+            )
+
+    def pop_related_messages(self, chat_id: int, parent_message_id: int) -> list[int]:
+        with self._conn() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                self._sql(
+                    "SELECT child_message_id FROM related_messages WHERE chat_id = ? AND parent_message_id = ?"
+                ),
+                (chat_id, parent_message_id),
+            )
+            ids = [int(r["child_message_id"]) for r in cur.fetchall()]
+            cur.execute(
+                self._sql("DELETE FROM related_messages WHERE chat_id = ? AND parent_message_id = ?"),
+                (chat_id, parent_message_id),
+            )
             return ids

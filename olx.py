@@ -81,6 +81,9 @@ class OlxAd:
     photo_url: str | None
     description: str = ""
     photos: list[str] = field(default_factory=list)
+    item_condition: str = ""
+    is_business: bool = False
+    has_olx_delivery: bool = False
 
 
 @dataclass
@@ -342,6 +345,17 @@ def _parse_ad(raw: dict[str, Any]) -> OlxAd | None:
 
     photo_urls = _extract_photos(raw)
 
+    item_condition = str(raw.get("itemCondition") or "").strip()
+    if not item_condition:
+        for p in raw.get("params") or []:
+            if isinstance(p, dict) and p.get("key") == "state" and p.get("value"):
+                item_condition = str(p["value"]).strip()
+                break
+
+    is_business = bool(raw.get("isBusiness", False))
+    delivery_rock_active = bool(((raw.get("delivery") or {}).get("rock") or {}).get("active", False))
+    has_olx_delivery = bool(raw.get("payAndShip")) or delivery_rock_active
+
     return OlxAd(
         ad_id=ad_id_int,
         title=title,
@@ -357,6 +371,9 @@ def _parse_ad(raw: dict[str, Any]) -> OlxAd | None:
         photo_url=photo_urls[0] if photo_urls else None,
         description=str(raw.get("description") or ""),
         photos=photo_urls,
+        item_condition=item_condition,
+        is_business=is_business,
+        has_olx_delivery=has_olx_delivery,
     )
 
 

@@ -8,7 +8,7 @@ import logging
 import time
 from typing import Any
 
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto, Update
 from telegram.constants import ParseMode
 from telegram.error import TelegramError
 from telegram.ext import (
@@ -65,6 +65,8 @@ def _build_filter_keyboard(rec: FilterRecord) -> InlineKeyboardMarkup:
     excl_list = parse_excluded_words(rec.excluded_words)
     excl_label = f"🚫 ({len(excl_list)})" if excl_list else "🚫"
     upd_label = "🔄 Act: DA" if rec.notify_updates else "🔄 Act: NU"
+    promo_label = "⭐ Promo: NU" if rec.ignore_promoted else "⭐ Promo: DA"
+    priv_label = "👤 Doar Privat: DA" if rec.only_private else "👤 Doar Privat: NU"
     pause_label = "⏸ Pauză" if rec.active else "▶ Pornește"
 
     return InlineKeyboardMarkup(
@@ -74,6 +76,10 @@ def _build_filter_keyboard(rec: FilterRecord) -> InlineKeyboardMarkup:
                 InlineKeyboardButton(excl_label, callback_data=f"excl:{rec.id}"),
                 InlineKeyboardButton(f"⏱ {_format_interval(rec.interval_minutes)}", callback_data=f"freqmenu:{rec.id}"),
                 InlineKeyboardButton(upd_label, callback_data=f"togupd:{rec.id}"),
+            ],
+            [
+                InlineKeyboardButton(promo_label, callback_data=f"togpromo:{rec.id}"),
+                InlineKeyboardButton(priv_label, callback_data=f"togpriv:{rec.id}"),
             ],
             [
                 InlineKeyboardButton("🔎 Verifică", callback_data=f"check:{rec.id}"),
@@ -88,6 +94,8 @@ def _build_filter_summary_text(rec: FilterRecord) -> str:
     status = "🟢 Activ" if rec.active else "⏸ În pauză"
     excl = rec.excluded_words.strip() or "niciunul"
     upd = "DA (preț + reactualizări)" if rec.notify_updates else "DOAR anunțuri noi & modificări preț"
+    promo = "Ignorate" if rec.ignore_promoted else "Incluse"
+    seller = "Doar persoane fizice" if rec.only_private else "Toți (privat + firme)"
     checked_ago = "niciodată"
     if rec.last_checked_at > 0:
         mins = max(0, int((time.time() - rec.last_checked_at) // 60))
@@ -98,6 +106,7 @@ def _build_filter_summary_text(rec: FilterRecord) -> str:
         f"Status: {status} · Frecvență: <b>{_format_interval(rec.interval_minutes)}</b> · Ultima verificare: {checked_ago}",
         f"🚫 Cuvinte excluse: <code>{html.escape(excl)}</code>",
         f"🔄 Actualizări: {upd}",
+        f"⭐ Promovate: {promo} · 👤 Vânzători: {seller}",
     ]
     if rec.last_error:
         lines.append(f"⚠️ Ultima eroare: <i>{html.escape(rec.last_error)}</i>")
@@ -402,11 +411,96 @@ def register_handlers(app: Application, db: Database, config: Config) -> None:
         query = update.callback_query
         if not query or not query.data:
             return
-        await query.answer()
 
         chat_id = update.effective_chat.id
         parts = query.data.split(":")
         action = parts[0]
+
+        if action == "delmsg":
+            msg = query.message
+            if msg:
+                # Also delete any opened photo gallery messages linked to this ad card
+                child_ids = db.pop_related_messages(chat_id, msg.message_id)
+                for cid in child_ids:
+                    try:
+                        await context.bot.delete_message(chat_id=chat_id, message_id=cid)
+                    except TelegramError:
+                        pass
+                try:
+                    await msg.delete()
+                    await query.answer("🗑 Șters")
+                except TelegramError:
+                    await query.answer("Nu am putut șterge mesajul (probabil mai vechi de 48h).", show_alert=True)
+            else:
+                await query.answer()
+            return
+
+        if action == "photos" and len(parts) >= 3 and parts[1].isdigit() and parts[2].isdigit():
+            f_id, ad_id = int(parts[1]), int(parts[2])
+            seen_ad = db.get_seen_ad(f_id, ad_id)
+            if not seen_ad or not seen_ad.photos:
+                await query.answer("Pozele pentru acest anunț nu mai sunt disponibile.", show_alert=True)
+                return
+
+            photo_urls = seen_ad.photos[:8]
+            parent_msg = query.message
+            reply_to = parent_msg.message_id if parent_msg else None
+            sent_ids: list[int] = []
+
+            try:
+                if len(photo_urls) >= 2:
+                    media = [
+                        InputMediaPhoto(
+                            media=u,
+                            caption=f"🖼 <b>{html.escape(seen_ad.title[:100])}</b> ({len(photo_urls)} poze)",
+                            parse_mode=ParseMode.HTML,
+                        )
+                        if i == 0
+                        else InputMediaPhoto(media=u)
+                        for i, u in enumerate(photo_urls)
+                    ]
+                    msgs = await context.bot.send_media_group(
+                        chat_id=chat_id,
+                        media=media,
+                        reply_to_message_id=reply_to,
+                    )
+                    sent_ids = [m.message_id for m in msgs]
+                else:
+                    m = await context.bot.send_photo(
+                        chat_id=chat_id,
+                        photo=photo_urls[0],
+                        reply_to_message_id=reply_to,
+                    )
+                    sent_ids = [m.message_id]
+            except TelegramError as exc:
+                logger.warning("Failed to send photo gallery for ad %s: %s", ad_id, exc)
+                await query.answer("Nu am putut încărca galeria foto de pe OLX.", show_alert=True)
+                return
+
+            await query.answer(f"🖼 Am trimis {len(photo_urls)} poze")
+            for sid in sent_ids:
+                db.record_sent_message(chat_id, sid)
+            if reply_to and sent_ids:
+                db.link_related_messages(chat_id, reply_to, sent_ids)
+
+            # Remove the "Vezi pozele" button from the card so it isn't clicked twice
+            if parent_msg:
+                try:
+                    await parent_msg.edit_reply_markup(
+                        reply_markup=InlineKeyboardMarkup(
+                            [
+                                [
+                                    InlineKeyboardButton("🔗 Deschide anunțul", url=seen_ad.url),
+                                    InlineKeyboardButton("🗑 Șterge", callback_data="delmsg"),
+                                ]
+                            ]
+                        )
+                    )
+                except TelegramError:
+                    pass
+            return
+
+        await query.answer()
 
         if action == "skipexcl":
             context.user_data.pop("pending", None)
@@ -489,6 +583,28 @@ def register_handlers(app: Application, db: Database, config: Config) -> None:
 
         elif action == "togupd":
             db.update_filter(rec.id, notify_updates=not rec.notify_updates)
+            updated = db.get_filter(rec.id)
+            assert updated is not None
+            await query.edit_message_text(
+                _build_filter_summary_text(updated),
+                parse_mode=ParseMode.HTML,
+                reply_markup=_build_filter_keyboard(updated),
+                disable_web_page_preview=True,
+            )
+
+        elif action == "togpromo":
+            db.update_filter(rec.id, ignore_promoted=not rec.ignore_promoted)
+            updated = db.get_filter(rec.id)
+            assert updated is not None
+            await query.edit_message_text(
+                _build_filter_summary_text(updated),
+                parse_mode=ParseMode.HTML,
+                reply_markup=_build_filter_keyboard(updated),
+                disable_web_page_preview=True,
+            )
+
+        elif action == "togpriv":
+            db.update_filter(rec.id, only_private=not rec.only_private)
             updated = db.get_filter(rec.id)
             assert updated is not None
             await query.edit_message_text(

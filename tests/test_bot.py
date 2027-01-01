@@ -7,7 +7,7 @@ import tempfile
 import unittest
 
 from db import Database
-from monitor import detect_changes, format_event_message, format_sample_ads_message
+from monitor import build_ad_keyboard, detect_changes, format_event_message, format_sample_ads_message
 from olx import (
     InvalidOlxUrlError,
     OlxAd,
@@ -28,7 +28,12 @@ def _sample_ad(
     last_refresh_time: str = "2026-12-30T10:00:00+02:00",
     is_promoted: bool = False,
     description: str = "Stare foarte bună",
+    photos: list[str] | None = None,
+    item_condition: str = "Nou",
+    is_business: bool = False,
+    has_olx_delivery: bool = True,
 ) -> OlxAd:
+    photo_list = photos if photos is not None else [f"https://cdn.olx.ro/{ad_id}_1.jpg"]
     return OlxAd(
         ad_id=ad_id,
         title=title,
@@ -41,8 +46,12 @@ def _sample_ad(
         created_time=created_time,
         last_refresh_time=last_refresh_time,
         is_promoted=is_promoted,
-        photo_url=None,
+        photo_url=photo_list[0] if photo_list else None,
         description=description,
+        photos=photo_list,
+        item_condition=item_condition,
+        is_business=is_business,
+        has_olx_delivery=has_olx_delivery,
     )
 
 
@@ -173,20 +182,63 @@ class TestChangeDetectionAndDb(unittest.TestCase):
         # Verify refresh only
         self.assertEqual(by_id[3].kind, "refreshed")
         msg3 = format_event_message(by_id[3], self.filter_rec)
-        self.assertIn("Anunț reactualizat", msg3)
+        self.assertIn("REACTUALIZAT", msg3)
 
-        # Verify brand new ad includes description snippet and fits Telegram 1024-char caption limit
+        # Verify brand new ad includes expandable blockquote, title hyperlink, badges, and fits 1024-char limit
         self.assertEqual(by_id[4].kind, "new")
-        msg4 = format_event_message(by_id[4], self.filter_rec, include_inline_link=True)
-        self.assertIn("Anunț nou", msg4)
-        self.assertIn("Stare foarte bună", msg4)
-        self.assertIn("Deschide anunțul pe OLX", msg4)
+        msg4 = format_event_message(by_id[4], self.filter_rec)
+        self.assertIn("ANUNȚ NOU", msg4)
+        self.assertIn('<a href="https://www.olx.ro/d/oferta/test-ID4.html"><b>Subwoofer nou</b></a>', msg4)
+        self.assertIn("<blockquote expandable>Stare foarte bună</blockquote>", msg4)
+        self.assertIn("✨ Nou", msg4)
+        self.assertIn("👤 Privat", msg4)
+        self.assertIn("📦 Livrare OLX", msg4)
         self.assertLessEqual(len(msg4), 1024)
+
+        # Verify buttons: [Deschide anunțul] [Șterge] + optional [Vezi pozele (N)]
+        kb_single = build_ad_keyboard(self.filter_rec.id, by_id[4].ad)
+        self.assertEqual(len(kb_single.inline_keyboard), 1)
+        self.assertEqual(kb_single.inline_keyboard[0][1].callback_data, "delmsg")
+
+        multi_photo_ad = _sample_ad(ad_id=99, photos=["https://a/1.jpg", "https://a/2.jpg", "https://a/3.jpg"])
+        kb_multi = build_ad_keyboard(self.filter_rec.id, multi_photo_ad)
+        self.assertEqual(len(kb_multi.inline_keyboard), 2)
+        self.assertEqual(kb_multi.inline_keyboard[1][0].callback_data, f"photos:{self.filter_rec.id}:99")
 
         # Verify DB update prevents re-alerting on identical subsequent poll
         self.db.upsert_seen_ads(self.filter_rec.id, to_upsert)
         events_again, _ = detect_changes(self.filter_rec, next_ads, self.db.get_seen_ads_map(self.filter_rec.id))
         self.assertEqual(events_again, [])
+
+        # Verify second price drop on ad1 (1000 -> 800 -> 700) shows cumulative diff vs initial price (1000)
+        ad1_second_drop = _sample_ad(ad_id=1, price_value=700.0, price_display="700 lei")
+        events_drop2, _ = detect_changes(
+            self.filter_rec, [ad1_second_drop], self.db.get_seen_ads_map(self.filter_rec.id)
+        )
+        self.assertEqual(len(events_drop2), 1)
+        msg_drop2 = format_event_message(events_drop2[0], self.filter_rec)
+        self.assertIn("<s>800 lei</s> → <b>700 lei</b>", msg_drop2)
+        self.assertIn("Față de primul preț (1 000 lei)", msg_drop2)
+        self.assertIn("-300 lei", msg_drop2)
+        self.assertIn("-30.0%", msg_drop2)
+
+    def test_only_private_and_ignore_promoted_toggles(self) -> None:
+        self.db.update_filter(self.filter_rec.id, ignore_promoted=True, only_private=True)
+        updated = self.db.get_filter(self.filter_rec.id)
+        assert updated is not None
+        ads = [
+            _sample_ad(ad_id=201, title="Promovat", is_promoted=True, is_business=False),
+            _sample_ad(ad_id=202, title="Firma", is_promoted=False, is_business=True),
+            _sample_ad(ad_id=203, title="Privat ok", is_promoted=False, is_business=False),
+        ]
+        events, _ = detect_changes(updated, ads, {})
+        self.assertEqual([e.ad.ad_id for e in events], [203])
+
+    def test_related_messages_link_and_pop(self) -> None:
+        self.db.link_related_messages(12345, 500, [501, 502, 503])
+        popped = self.db.pop_related_messages(12345, 500)
+        self.assertEqual(sorted(popped), [501, 502, 503])
+        self.assertEqual(self.db.pop_related_messages(12345, 500), [])
 
     def test_sample_ads_preview_prioritizes_non_promoted(self) -> None:
         ads = [

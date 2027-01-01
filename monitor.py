@@ -37,6 +37,9 @@ class AdEvent:
     old_price_value: float | None = None
     price_diff: float | None = None
     price_diff_pct: float | None = None
+    initial_price_display: str | None = None
+    initial_price_diff: float | None = None
+    initial_price_diff_pct: float | None = None
     also_refreshed: bool = False
     sample_index: int | None = None
     sample_total: int | None = None
@@ -92,6 +95,8 @@ def detect_changes(
     for ad in current_ads:
         if filter_rec.ignore_promoted and ad.is_promoted:
             continue
+        if filter_rec.only_private and ad.is_business:
+            continue
 
         # Always store/refresh in seen_ads so later un-excluded words don't trigger old floods
         old = seen_map.get(ad.ad_id)
@@ -108,6 +113,21 @@ def detect_changes(
         refreshed = _is_refreshed(old.last_refresh_time, ad.last_refresh_time)
 
         if price_kind is not None:
+            # Compute total diff vs the very first price ever observed (if different from previous price)
+            init_display: str | None = None
+            init_diff: float | None = None
+            init_pct: float | None = None
+            if (
+                old.initial_price_value is not None
+                and old.price_value is not None
+                and ad.price_value is not None
+                and abs(old.initial_price_value - old.price_value) >= 0.01
+                and (old.initial_price_currency or "") == (ad.price_currency or "")
+            ):
+                init_display = old.initial_price_display or f"{old.initial_price_value:g}"
+                init_diff = round(ad.price_value - old.initial_price_value, 2)
+                init_pct = round((init_diff / old.initial_price_value) * 100, 1) if old.initial_price_value > 0 else None
+
             events.append(
                 AdEvent(
                     kind=price_kind,
@@ -116,6 +136,9 @@ def detect_changes(
                     old_price_value=old.price_value,
                     price_diff=diff,
                     price_diff_pct=pct,
+                    initial_price_display=init_display,
+                    initial_price_diff=init_diff,
+                    initial_price_diff_pct=init_pct,
                     also_refreshed=refreshed,
                 )
             )
@@ -142,27 +165,46 @@ def _format_ro_datetime(iso_ts: str) -> str:
     return dt.strftime("%d.%m.%Y %H:%M")
 
 
+def _format_badges(ad: OlxAd) -> str:
+    badges: list[str] = []
+    cond = (ad.item_condition or "").strip()
+    if cond:
+        low = cond.lower()
+        if low in ("nou", "new"):
+            badges.append("✨ Nou")
+        elif low in ("utilizat", "used", "second hand"):
+            badges.append("♻️ Utilizat")
+        else:
+            badges.append(f"🏷 {html.escape(cond)}")
+
+    badges.append("🏢 Firmă" if ad.is_business else "👤 Privat")
+    if ad.has_olx_delivery:
+        badges.append("📦 Livrare OLX")
+    if ad.is_promoted:
+        badges.append("⭐ Promovat")
+    return " · ".join(badges)
+
+
 def format_event_message(
     event: AdEvent,
     filter_rec: FilterRecord,
     include_inline_link: bool = False,
 ) -> str:
-    """Format an HTML Telegram message/caption for a new, price-changed, refreshed, or sample ad."""
+    """Format an HTML Telegram message/caption with prominent price, title hyperlink, badges, and expandable quote."""
     ad = event.ad
     title = html.escape(ad.title)
+    safe_url = html.escape(ad.url, quote=True)
     location = html.escape(ad.location)
     filter_name = html.escape(filter_rec.name)
     price_now = html.escape(ad.price_display)
-    neg_tag = " (negociabil)" if ad.negotiable else ""
-    promo_tag = " • ⭐ Promovat" if ad.is_promoted else ""
+    neg_tag = " <i>(neg.)</i>" if ad.negotiable else ""
 
+    header_lines: list[str] = []
     if event.kind == "sample":
         idx_str = f" {event.sample_index}/{event.sample_total}" if event.sample_index and event.sample_total else ""
-        header = f"📌 <b>Exemplu din căutare{idx_str}</b>{promo_tag}"
-        price_line = f"💰 <b>Preț:</b> {price_now}{neg_tag}"
+        header_lines.append(f"📌 <b>EXEMPLU{idx_str}</b>  ·  💰 <b>{price_now}</b>{neg_tag}")
     elif event.kind == "new":
-        header = f"🆕 <b>Anunț nou</b>{promo_tag}"
-        price_line = f"💰 <b>Preț:</b> {price_now}{neg_tag}"
+        header_lines.append(f"🆕 <b>ANUNȚ NOU</b>  ·  💰 <b>{price_now}</b>{neg_tag}")
     elif event.kind == "price_down":
         delta_parts: list[str] = []
         if event.price_diff is not None:
@@ -171,9 +213,9 @@ def format_event_message(
             delta_parts.append(f"{event.price_diff_pct:+.1f}%")
         delta_str = f" ({' / '.join(delta_parts)})" if delta_parts else ""
         extra = " + reactualizat" if event.also_refreshed else ""
-        header = f"📉 <b>Preț scăzut{extra}!</b>{html.escape(delta_str)}"
         old_p = html.escape(event.old_price_display or "—")
-        price_line = f"💰 <b>Preț:</b> <s>{old_p}</s> → <b>{price_now}</b>{neg_tag}"
+        header_lines.append(f"📉 <b>PREȚ SCĂZUT{extra}!</b>{html.escape(delta_str)}")
+        header_lines.append(f"💰 <s>{old_p}</s> → <b>{price_now}</b>{neg_tag}")
     elif event.kind == "price_up":
         delta_parts = []
         if event.price_diff is not None:
@@ -182,53 +224,81 @@ def format_event_message(
             delta_parts.append(f"{event.price_diff_pct:+.1f}%")
         delta_str = f" ({' / '.join(delta_parts)})" if delta_parts else ""
         extra = " + reactualizat" if event.also_refreshed else ""
-        header = f"📈 <b>Preț crescut{extra}</b>{html.escape(delta_str)}"
         old_p = html.escape(event.old_price_display or "—")
-        price_line = f"💰 <b>Preț:</b> <s>{old_p}</s> → <b>{price_now}</b>{neg_tag}"
+        header_lines.append(f"📈 <b>PREȚ CRESCUT{extra}</b>{html.escape(delta_str)}")
+        header_lines.append(f"💰 <s>{old_p}</s> → <b>{price_now}</b>{neg_tag}")
     elif event.kind == "price_changed":
         extra = " + reactualizat" if event.also_refreshed else ""
-        header = f"💱 <b>Preț modificat{extra}</b>"
         old_p = html.escape(event.old_price_display or "—")
-        price_line = f"💰 <b>Preț:</b> <s>{old_p}</s> → <b>{price_now}</b>{neg_tag}"
+        header_lines.append(f"💱 <b>PREȚ MODIFICAT{extra}</b>")
+        header_lines.append(f"💰 <s>{old_p}</s> → <b>{price_now}</b>{neg_tag}")
     else:  # refreshed
-        header = f"🔄 <b>Anunț reactualizat</b>{promo_tag}"
-        price_line = f"💰 <b>Preț:</b> {price_now}{neg_tag} <i>(nemodificat)</i>"
+        header_lines.append(f"🔄 <b>REACTUALIZAT</b>  ·  💰 <b>{price_now}</b>{neg_tag}")
 
-    base_lines = [
-        header,
-        "",
-        f"<b>{title}</b>",
-        price_line,
-        f"📍 {location}",
-    ]
+    # Show cumulative price history vs first observed price when it has changed multiple times
+    if event.initial_price_display and event.initial_price_diff is not None:
+        init_parts = [_format_money_delta(event.initial_price_diff, ad.price_currency)]
+        if event.initial_price_diff_pct is not None:
+            init_parts.append(f"{event.initial_price_diff_pct:+.1f}%")
+        init_p = html.escape(event.initial_price_display)
+        header_lines.append(f"📊 Față de primul preț ({init_p}): <b>{html.escape(' / '.join(init_parts))}</b>")
+
+    title_line = f'🔔 <a href="{safe_url}"><b>{title}</b></a>' if safe_url else f"🔔 <b>{title}</b>"
+    badges_line = _format_badges(ad)
 
     if event.kind in ("new", "sample"):
-        base_lines.append(f"🕒 Publicat: {_format_ro_datetime(ad.created_time)}")
+        meta_line = f"📍 {location} · 🕒 {_format_ro_datetime(ad.created_time)}"
     else:
-        base_lines.append(
-            f"🕒 Actualizat: {_format_ro_datetime(ad.last_refresh_time)} "
+        meta_line = (
+            f"📍 {location} · 🕒 {_format_ro_datetime(ad.last_refresh_time)} "
             f"(creat: {_format_ro_datetime(ad.created_time)})"
         )
 
-    footer_lines = [f"🔍 Filtru: <i>{filter_name}</i>"]
-    if include_inline_link and ad.url:
-        safe_url = html.escape(ad.url, quote=True)
+    base_lines = header_lines + ["", title_line, badges_line, meta_line]
+
+    footer_lines = [f"🔍 <i>{filter_name}</i>"]
+    if include_inline_link and safe_url:
         footer_lines.append(f'🔗 <a href="{safe_url}">Deschide anunțul pe OLX</a>')
 
-    # Dynamically fit description snippet so the total HTML caption stays safely under Telegram's 1024-char limit
+    # Dynamically fit expandable blockquote description under Telegram's 1024-char caption limit
+    overhead_tags = len("<blockquote expandable></blockquote>") + 4
     without_desc = "\n".join(base_lines + footer_lines)
-    available_for_desc = 980 - len(without_desc)
+    available_for_desc = 1000 - len(without_desc) - overhead_tags
     desc_lines: list[str] = []
     if available_for_desc >= 40 and ad.description:
-        snippet = clean_description_snippet(ad.description, max_chars=min(240, available_for_desc - 16))
+        snippet = clean_description_snippet(ad.description, max_chars=min(380, available_for_desc))
         if snippet:
-            desc_lines = ["", f"📝 <i>{html.escape(snippet)}</i>"]
+            desc_lines = ["", f"<blockquote expandable>{html.escape(snippet)}</blockquote>"]
 
     text = "\n".join(base_lines + desc_lines + [""] + footer_lines)
     if len(text) > 1020:
-        # Safety fallback if title + URL are extraordinarily long
         text = "\n".join(base_lines + footer_lines)[:1017] + "..."
     return text
+
+
+def build_ad_keyboard(
+    filter_id: int,
+    ad: OlxAd,
+    include_photos_button: bool = True,
+) -> InlineKeyboardMarkup:
+    """Build inline buttons for an ad card: [Deschide anunțul] [Șterge] + optional [Vezi pozele (N)]."""
+    photo_count = len(ad.photos) if ad.photos else (1 if ad.photo_url else 0)
+    rows: list[list[InlineKeyboardButton]] = [
+        [
+            InlineKeyboardButton("🔗 Deschide anunțul", url=ad.url),
+            InlineKeyboardButton("🗑 Șterge", callback_data="delmsg"),
+        ]
+    ]
+    if include_photos_button and photo_count >= 2:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    f"🖼 Vezi pozele ({photo_count})",
+                    callback_data=f"photos:{filter_id}:{ad.ad_id}",
+                )
+            ]
+        )
+    return InlineKeyboardMarkup(rows)
 
 
 def pick_sample_ads(ads: list[OlxAd], limit: int = 4) -> list[OlxAd]:
@@ -268,37 +338,13 @@ async def send_event_notification(
     filter_rec: FilterRecord,
     event: AdEvent,
 ) -> None:
-    """Send a separate Telegram message/album for one ad (all photos + description snippet)."""
+    """Send 1 clean message per ad (main photo + expandable quote + Deschide/Șterge + on-demand photos button)."""
+    caption = format_event_message(event, filter_rec, include_inline_link=False)
+    keyboard = build_ad_keyboard(filter_rec.id, event.ad, include_photos_button=True)
+
     photo_urls = list(event.ad.photos[:MAX_PHOTOS_PER_AD])
     if not photo_urls and event.ad.photo_url:
         photo_urls = [event.ad.photo_url]
-
-    # Case 1: 2+ photos -> send as a Telegram photo album with clickable link in caption
-    if len(photo_urls) >= 2:
-        album_caption = format_event_message(event, filter_rec, include_inline_link=True)
-        media = [
-            InputMediaPhoto(media=u, caption=album_caption, parse_mode=ParseMode.HTML)
-            if idx == 0
-            else InputMediaPhoto(media=u)
-            for idx, u in enumerate(photo_urls)
-        ]
-        try:
-            msgs = await bot.send_media_group(chat_id=filter_rec.chat_id, media=media)
-            for m in msgs:
-                db.record_sent_message(filter_rec.chat_id, m.message_id)
-            return
-        except TelegramError as exc:
-            logger.debug(
-                "send_media_group failed for ad %s (%s), falling back to single photo.",
-                event.ad.ad_id,
-                exc,
-            )
-
-    # Case 2: 1 photo (or fallback from album) -> send_photo with inline button
-    caption = format_event_message(event, filter_rec, include_inline_link=False)
-    keyboard = InlineKeyboardMarkup(
-        [[InlineKeyboardButton("🔗 Deschide anunțul pe OLX", url=event.ad.url)]]
-    )
 
     msg = None
     if photo_urls:
@@ -313,7 +359,6 @@ async def send_event_notification(
         except TelegramError as exc:
             logger.debug("send_photo failed for ad %s (%s), falling back to text.", event.ad.ad_id, exc)
 
-    # Case 3: no photos or photo fetch failed -> text message with inline button
     if msg is None:
         msg = await bot.send_message(
             chat_id=filter_rec.chat_id,
