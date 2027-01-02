@@ -6,6 +6,7 @@ import asyncio
 import html
 import logging
 import time
+import uuid
 from typing import Any
 
 from urllib.parse import quote, urlsplit, urlunsplit
@@ -36,6 +37,7 @@ from olx import (
     test_olx_connection,
     validate_proxy_url,
 )
+from proxy_manager import ProxyManager, normalize_proxy_input
 
 logger = logging.getLogger(__name__)
 
@@ -165,6 +167,14 @@ def _build_freq_keyboard(filter_id: int, current_minutes: int, back_to_card: boo
     return InlineKeyboardMarkup(rows)
 
 
+def _cancel_task_keyboard(task_id: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([[InlineKeyboardButton("❌ Anulează", callback_data=f"canceltask:{task_id}")]])
+
+
+def _cancel_input_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([[InlineKeyboardButton("❌ Anulează", callback_data="cancelinput")]])
+
+
 async def _run_with_slow_notice(
     coro: Any,
     edit_fn: Any,
@@ -172,6 +182,7 @@ async def _run_with_slow_notice(
     trace: FetchTrace,
     timeout_seconds: int,
     slow_after: float = 15.0,
+    reply_markup: InlineKeyboardMarkup | None = None,
 ) -> Any:
     """Run an async OLX check; if it takes > slow_after seconds, edit status message with live diagnostic."""
 
@@ -186,7 +197,7 @@ async def _run_with_slow_notice(
             f"• Timeout maxim automat: {timeout_seconds}s"
         )
         try:
-            await edit_fn(diag_text, parse_mode=ParseMode.HTML)
+            await edit_fn(diag_text, parse_mode=ParseMode.HTML, reply_markup=reply_markup)
         except TelegramError:
             pass
 
@@ -206,32 +217,128 @@ def _build_proxy_keyboard(has_proxy: bool) -> InlineKeyboardMarkup:
         [
             InlineKeyboardButton("✏️ Schimbă proxy", callback_data="proxyset"),
             InlineKeyboardButton("🧪 Testează", callback_data="proxytest"),
-        ]
+        ],
+        [InlineKeyboardButton("📋 Listă & Rotație (/proxies)", callback_data="poolmenu")],
     ]
     if has_proxy:
         rows.append([InlineKeyboardButton("🚫 Dezactivează proxy (Direct)", callback_data="proxyoff")])
     return InlineKeyboardMarkup(rows)
 
 
-def _build_proxy_status_text(db: Database) -> tuple[str, bool]:
+def _build_proxy_status_text(db: Database, proxy_manager: ProxyManager) -> tuple[str, bool]:
     proxy_url, source = db.get_effective_proxy()
     shown = mask_proxy_url(proxy_url)
+    pool_state = proxy_manager.get_state()
+    pool_note = ""
+    if pool_state.enabled and pool_state.entries:
+        pool_note = (
+            f"\n• 🔄 <b>Rotație activă:</b> <b>{len(pool_state.entries)}</b> proxy-uri "
+            "(lista /proxies are prioritate!)\n"
+        )
+    elif pool_state.entries:
+        pool_note = f"\n• 📋 Listă /proxies: {len(pool_state.entries)} salvate (rotație OFF)\n"
+
     text = (
         "🌐 <b>Configurare Proxy OLX</b>\n\n"
-        f"• Activ: <code>{html.escape(shown)}</code>\n"
-        f"• Sursă: <i>{html.escape(source)}</i>\n\n"
+        f"• Proxy unic: <code>{html.escape(shown)}</code>\n"
+        f"• Sursă: <i>{html.escape(source)}</i>"
+        f"{pool_note}\n"
         "<b>Formate suportate:</b>\n"
-        "• <code>http://ip:port</code> (proxy HTTP / HTTP CONNECT pt. HTTPS)\n"
+        "• <code>ip:port</code> sau <code>http://ip:port</code>\n"
         "• <code>https://ip:port</code> (proxy cu TLS propriu)\n"
         "• <code>socks4://ip:port</code> / <code>socks5://ip:port</code>\n"
         "• Cu autentificare: <code>http://user:pass@ip:port</code>\n\n"
-        "<i>Rapid: <code>/proxy http://ip:port</code> sau <code>/proxy off</code></i>"
+        "<i>Rapid: <code>/proxy ip:port</code>, <code>/proxy off</code> sau <code>/proxies</code></i>"
     )
     return text, bool(proxy_url)
 
 
-def register_handlers(app: Application, db: Database, config: Config) -> None:
+def _build_pool_status_text(proxy_manager: ProxyManager) -> tuple[str, int]:
+    st = proxy_manager.get_state()
+    now = time.time()
+    rot_badge = "🟢 ACTIVĂ" if st.enabled else "⚪ DEZACTIVATĂ"
+    lines = [
+        "🔄 <b>Listă Proxy-uri & Rotație Automată</b>",
+        f"Status rotație: <b>{rot_badge}</b> · Cooldown eșec: <b>{st.cooldown_seconds}s</b>",
+        "",
+    ]
+    if not st.entries:
+        lines.append("<i>Lista este goală. Apasă ➕ Adaugă proxy sau trimite <code>/proxies add ip:port</code>.</i>")
+    else:
+        for idx, entry in enumerate(st.entries):
+            num = idx + 1
+            pointer = " ◀" if st.enabled and idx == (st.current_index % len(st.entries)) else ""
+            if entry.is_in_cooldown(now):
+                badge = f"⏳ ({entry.cooldown_remaining(now)}s)"
+            elif entry.status == "ok":
+                badge = "✅"
+            elif entry.status == "failed":
+                badge = "❌"
+            else:
+                badge = "⚪"
+            masked = html.escape(mask_proxy_url(entry.url))
+            lines.append(f"{num}. {badge} <code>{masked}</code>{pointer}")
+        lines.append("")
+        if st.enabled:
+            lines.append("<i>La fiecare request, botul încearcă proxy-urile pe rând cu failover automat.</i>")
+        else:
+            lines.append("<i>Rotația este oprită — se folosește proxy-ul unic din /proxy (sau conexiune directă).</i>")
+
+    return "\n".join(lines)[:3800], len(st.entries)
+
+
+def _build_pool_keyboard(proxy_manager: ProxyManager) -> InlineKeyboardMarkup:
+    st = proxy_manager.get_state()
+    rot_label = "🔄 Rotație: ON" if st.enabled else "🔄 Rotație: OFF"
+    rows: list[list[InlineKeyboardButton]] = [
+        [
+            InlineKeyboardButton("➕ Adaugă proxy", callback_data="pooladd"),
+            InlineKeyboardButton(rot_label, callback_data="pooltoggle"),
+        ]
+    ]
+    if st.entries:
+        rows.append(
+            [
+                InlineKeyboardButton("🧪 Testează rotația", callback_data="pooltest"),
+                InlineKeyboardButton("🗑 Șterge proxy", callback_data="pooldelmenu"),
+            ]
+        )
+        rows.append([InlineKeyboardButton("🧹 Golește lista", callback_data="poolclearask")])
+    rows.append([InlineKeyboardButton("← Înapoi la /proxy", callback_data="proxymenu")])
+    return InlineKeyboardMarkup(rows)
+
+
+def register_handlers(
+    app: Application,
+    db: Database,
+    config: Config,
+    proxy_manager: ProxyManager | None = None,
+) -> None:
     """Attach all command, text, and inline-callback handlers to the Telegram Application."""
+    pm = proxy_manager if proxy_manager is not None else ProxyManager(db)
+    active_tasks: dict[str, tuple[int, asyncio.Task[Any]]] = {}
+
+    async def _clear_pending_prompt_button(bot: Any, chat_id: int, pending: dict[str, Any] | None) -> None:
+        if not pending:
+            return
+        msg_id = pending.get("prompt_msg_id")
+        if msg_id:
+            try:
+                await bot.edit_message_reply_markup(chat_id=chat_id, message_id=int(msg_id), reply_markup=None)
+            except TelegramError:
+                pass
+
+    async def _run_cancellable(
+        chat_id: int,
+        task_id: str,
+        coro: Any,
+    ) -> Any:
+        task: asyncio.Task[Any] = asyncio.create_task(coro)
+        active_tasks[task_id] = (chat_id, task)
+        try:
+            return await task
+        finally:
+            active_tasks.pop(task_id, None)
 
     async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not _is_authorized(update, config):
@@ -258,6 +365,7 @@ def register_handlers(app: Application, db: Database, config: Config) -> None:
             "/list — 📝 Gestionează filtrele (frecvență, cuvinte excluse, pauză, ștergere)\n"
             "/check — 🔄 Verifică acum toate filtrele active\n"
             "/proxy — 🌐 Configurează sau testează proxy-ul\n"
+            "/proxies — 🔄 Listă proxy-uri & rotație automată cu failover\n"
             "/stats — 📊 Statistici bot\n"
             "/clear — 🗑 Șterge notificările recente (ultimele 48h)"
             f"{lock_hint}",
@@ -283,23 +391,33 @@ def register_handlers(app: Application, db: Database, config: Config) -> None:
             await _reject_unauthorized(update)
             return
 
-        context.user_data["pending"] = {"mode": "awaiting_url"}
-        await update.message.reply_text(
+        prompt = await update.message.reply_text(
             "➕ Trimite un <b>link de căutare de pe OLX.ro</b>.\n\n"
             "Caută pe OLX ce te interesează, aplică filtrele dorite (preț, locație, rază etc.), apoi copiază link-ul.\n\n"
             "<b>Exemplu:</b>\n"
-            "<code>https://www.olx.ro/oferte/q-dji-osmo-360/</code>\n\n"
-            "<i>Trimite /cancel pentru a anula.</i>",
+            "<code>https://www.olx.ro/oferte/q-dji-osmo-360/</code>",
             parse_mode=ParseMode.HTML,
+            reply_markup=_cancel_input_keyboard(),
             disable_web_page_preview=True,
         )
+        context.user_data["pending"] = {"mode": "awaiting_url", "prompt_msg_id": prompt.message_id}
 
     async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not _is_authorized(update, config):
             await _reject_unauthorized(update)
             return
-        context.user_data.pop("pending", None)
-        await update.message.reply_text("❌ Operațiune anulată.")
+        chat_id = update.effective_chat.id
+        pending = context.user_data.pop("pending", None)
+        await _clear_pending_prompt_button(context.bot, chat_id, pending)
+        cancelled_running = 0
+        for tid, (t_chat, task) in list(active_tasks.items()):
+            if t_chat == chat_id and not task.done():
+                task.cancel()
+                cancelled_running += 1
+        if cancelled_running:
+            await update.message.reply_text(f"🛑 Am anulat {cancelled_running} acțiune(i) în desfășurare.")
+        else:
+            await update.message.reply_text("❌ Operațiune anulată.")
 
     async def cmd_list(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not _is_authorized(update, config):
@@ -369,45 +487,70 @@ def register_handlers(app: Application, db: Database, config: Config) -> None:
             await update.message.reply_text("Nu ai filtre active de verificat. Folosește /add sau /list.")
             return
 
-        status_msg = await update.message.reply_text(f"🔄 Verific {len(items)} filtru(e) active pe OLX...")
+        task_id = uuid.uuid4().hex[:8]
+        cancel_kb = _cancel_task_keyboard(task_id)
+        status_msg = await update.message.reply_text(
+            f"🔄 Verific {len(items)} filtru(e) active pe OLX...",
+            reply_markup=cancel_kb,
+        )
         total_sent = 0
         errors = 0
-        for idx, rec in enumerate(items, start=1):
-            trace = FetchTrace()
-            try:
-                await status_msg.edit_text(
-                    f"🔄 Verific ({idx}/{len(items)}): <b>{html.escape(rec.name)}</b>...",
-                    parse_mode=ParseMode.HTML,
-                )
-            except TelegramError:
-                pass
-            try:
-                sent, err = await _run_with_slow_notice(
-                    check_filter_once(
-                        context.bot,
-                        db,
-                        rec,
-                        timeout=config.request_timeout_seconds,
-                        trace=trace,
-                    ),
-                    status_msg.edit_text,
-                    rec.name,
-                    trace,
-                    timeout_seconds=config.request_timeout_seconds,
-                )
-            except Exception as exc:
-                logger.exception("Unexpected error during /check for filter #%s", rec.id)
-                sent, err = 0, str(exc)
-            total_sent += sent
-            if err:
-                errors += 1
-            if idx < len(items):
-                await asyncio.sleep(0.8)
+        checked = 0
+
+        async def _check_all() -> None:
+            nonlocal total_sent, errors, checked
+            for idx, rec in enumerate(items, start=1):
+                trace = FetchTrace()
+                try:
+                    await status_msg.edit_text(
+                        f"🔄 Verific ({idx}/{len(items)}): <b>{html.escape(rec.name)}</b>...",
+                        parse_mode=ParseMode.HTML,
+                        reply_markup=cancel_kb,
+                    )
+                except TelegramError:
+                    pass
+                try:
+                    sent, err = await _run_with_slow_notice(
+                        check_filter_once(
+                            context.bot,
+                            db,
+                            rec,
+                            timeout=config.request_timeout_seconds,
+                            trace=trace,
+                            proxy_manager=pm,
+                        ),
+                        status_msg.edit_text,
+                        rec.name,
+                        trace,
+                        timeout_seconds=config.request_timeout_seconds,
+                        reply_markup=cancel_kb,
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.exception("Unexpected error during /check for filter #%s", rec.id)
+                    sent, err = 0, str(exc)
+                checked += 1
+                total_sent += sent
+                if err:
+                    errors += 1
+                if idx < len(items):
+                    await asyncio.sleep(0.8)
+
+        try:
+            await _run_cancellable(chat_id, task_id, _check_all())
+        except asyncio.CancelledError:
+            await status_msg.edit_text(
+                f"🛑 Verificare anulată ({checked}/{len(items)} verificate, <b>{total_sent}</b> notificări trimise).",
+                parse_mode=ParseMode.HTML,
+                reply_markup=None,
+            )
+            return
 
         summary = f"✅ Verificare finalizată ({len(items)} filtre): <b>{total_sent}</b> notificări noi."
         if errors:
             summary += f" (⚠️ {errors} erori — vezi detalii în /list)"
-        await status_msg.edit_text(summary, parse_mode=ParseMode.HTML)
+        await status_msg.edit_text(summary, parse_mode=ParseMode.HTML, reply_markup=None)
 
     async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not _is_authorized(update, config):
@@ -419,13 +562,18 @@ def register_handlers(app: Application, db: Database, config: Config) -> None:
         active_filters = [f for f in all_filters if f.active]
         seen_count = db.count_seen_ads(chat_id=chat_id)
         backend = "PostgreSQL (cloud)" if db.is_postgres else "SQLite (local)"
-        proxy_url, proxy_src = db.get_effective_proxy()
+        pool_st = pm.get_state()
+        if pool_st.enabled and pool_st.entries:
+            conn_info = f"Rotație activă ({len(pool_st.entries)} proxy-uri)"
+        else:
+            proxy_url, proxy_src = db.get_effective_proxy()
+            conn_info = f"{mask_proxy_url(proxy_url)} ({proxy_src})"
 
         await update.message.reply_text(
             "📊 <b>Status bot</b>\n\n"
             f"• Filtre totale: <b>{len(all_filters)}</b> ({len(active_filters)} active)\n"
             f"• Anunțuri memorate (istoric prețuri): <b>{seen_count}</b>\n"
-            f"• Conexiune OLX: <code>{html.escape(mask_proxy_url(proxy_url))}</code> (<i>{html.escape(proxy_src)}</i>)\n"
+            f"• Conexiune OLX: <code>{html.escape(conn_info)}</code>\n"
             f"• Bază de date: <code>{backend}</code>",
             parse_mode=ParseMode.HTML,
         )
@@ -435,10 +583,11 @@ def register_handlers(app: Application, db: Database, config: Config) -> None:
             await _reject_unauthorized(update)
             return
 
-        context.user_data.pop("pending", None)
+        pending = context.user_data.pop("pending", None)
+        await _clear_pending_prompt_button(context.bot, update.effective_chat.id, pending)
         args = context.args or []
         if not args:
-            text, has_proxy = _build_proxy_status_text(db)
+            text, has_proxy = _build_proxy_status_text(db, pm)
             await update.message.reply_text(
                 text,
                 parse_mode=ParseMode.HTML,
@@ -449,27 +598,92 @@ def register_handlers(app: Application, db: Database, config: Config) -> None:
         raw_arg = " ".join(args).strip()
         if raw_arg.lower() in {"off", "none", "clear", "direct", "disable", "reset"}:
             db.set_setting("olx_proxy", "")
-            text, has_proxy = _build_proxy_status_text(db)
+            text, has_proxy = _build_proxy_status_text(db, pm)
             await update.message.reply_text(
-                "✅ Proxy dezactivat — botul se va conecta <b>direct</b> de la următorul request.\n\n" + text,
+                "✅ Proxy unic dezactivat — botul se va conecta <b>direct</b> (dacă rotația /proxies e OFF).\n\n" + text,
                 parse_mode=ParseMode.HTML,
                 reply_markup=_build_proxy_keyboard(has_proxy),
             )
             return
 
         try:
-            validated = validate_proxy_url(raw_arg)
+            validated = normalize_proxy_input(raw_arg)
         except ValueError as exc:
             await update.message.reply_text(f"⚠️ {html.escape(str(exc))}", parse_mode=ParseMode.HTML)
             return
 
         db.set_setting("olx_proxy", validated)
-        text, has_proxy = _build_proxy_status_text(db)
+        text, has_proxy = _build_proxy_status_text(db, pm)
         await update.message.reply_text(
             f"✅ Proxy salvat: <code>{html.escape(mask_proxy_url(validated))}</code>\n"
             "Se aplică imediat la următorul request (fără restart).\n\n" + text,
             parse_mode=ParseMode.HTML,
             reply_markup=_build_proxy_keyboard(has_proxy),
+        )
+
+    async def cmd_proxies(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not _is_authorized(update, config):
+            await _reject_unauthorized(update)
+            return
+
+        pending = context.user_data.pop("pending", None)
+        await _clear_pending_prompt_button(context.bot, update.effective_chat.id, pending)
+        args = context.args or []
+        if not args:
+            text, _ = _build_pool_status_text(pm)
+            await update.message.reply_text(
+                text,
+                parse_mode=ParseMode.HTML,
+                reply_markup=_build_pool_keyboard(pm),
+            )
+            return
+
+        sub = args[0].lower()
+        rest = " ".join(args[1:]).strip()
+        if sub in {"on", "enable", "start"}:
+            pm.set_enabled(True)
+            note = "✅ Rotația automată a fost <b>activată</b>."
+        elif sub in {"off", "disable", "stop"}:
+            pm.set_enabled(False)
+            note = "⚪ Rotația automată a fost <b>dezactivată</b>."
+        elif sub == "clear":
+            pm.clear_proxies()
+            note = "🧹 Lista de proxy-uri a fost golită."
+        elif sub in {"add", "+"}:
+            if not rest:
+                await update.message.reply_text(
+                    "Folosire: <code>/proxies add ip:port</code> (sau <code>socks5://user:pass@ip:port</code>).",
+                    parse_mode=ParseMode.HTML,
+                )
+                return
+            try:
+                added, dupes, _ = pm.add_proxies(rest)
+            except ValueError as exc:
+                await update.message.reply_text(f"⚠️ {html.escape(str(exc))}", parse_mode=ParseMode.HTML)
+                return
+            note = f"✅ Adăugate: <b>{len(added)}</b>" + (f" (duplicate ignorate: {len(dupes)})" if dupes else "")
+        elif sub in {"del", "rm", "remove", "delete"}:
+            if not rest.isdigit():
+                await update.message.reply_text("Folosire: <code>/proxies del 1</code>", parse_mode=ParseMode.HTML)
+                return
+            removed, _ = pm.remove_proxy_by_index(int(rest))
+            if not removed:
+                await update.message.reply_text("⚠️ Număr de proxy invalid.", parse_mode=ParseMode.HTML)
+                return
+            note = f"🗑 Șters: <code>{html.escape(mask_proxy_url(removed.url))}</code>"
+        else:
+            try:
+                added, dupes, _ = pm.add_proxies(" ".join(args))
+                note = f"✅ Adăugate: <b>{len(added)}</b>" + (f" (duplicate: {len(dupes)})" if dupes else "")
+            except ValueError as exc:
+                await update.message.reply_text(f"⚠️ {html.escape(str(exc))}", parse_mode=ParseMode.HTML)
+                return
+
+        text, _ = _build_pool_status_text(pm)
+        await update.message.reply_text(
+            f"{note}\n\n{text}",
+            parse_mode=ParseMode.HTML,
+            reply_markup=_build_pool_keyboard(pm),
         )
 
     async def cmd_clear(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -500,26 +714,39 @@ def register_handlers(app: Application, db: Database, config: Config) -> None:
             await update.message.reply_text(f"⚠️ {exc}", parse_mode=ParseMode.HTML)
             return
 
-        checking_msg = await update.message.reply_text("🔎 Verific link-ul pe OLX.ro...")
-        proxy_url, _ = await asyncio.to_thread(db.get_effective_proxy)
-        trace = FetchTrace(proxy_label=mask_proxy_url(proxy_url))
+        task_id = uuid.uuid4().hex[:8]
+        cancel_kb = _cancel_task_keyboard(task_id)
+        checking_msg = await update.message.reply_text(
+            "🔎 Verific link-ul pe OLX.ro...",
+            reply_markup=cancel_kb,
+        )
+        trace = FetchTrace()
         try:
-            result = await _run_with_slow_notice(
-                fetch_olx_search(
-                    fetch_url,
-                    timeout=config.request_timeout_seconds,
-                    proxy_url=proxy_url,
-                    trace=trace,
+            result = await _run_cancellable(
+                chat_id,
+                task_id,
+                _run_with_slow_notice(
+                    fetch_olx_search(
+                        fetch_url,
+                        timeout=config.request_timeout_seconds,
+                        trace=trace,
+                        proxy_manager=pm,
+                    ),
+                    checking_msg.edit_text,
+                    "link-ul OLX",
+                    trace,
+                    timeout_seconds=config.request_timeout_seconds,
+                    reply_markup=cancel_kb,
                 ),
-                checking_msg.edit_text,
-                "link-ul OLX",
-                trace,
-                timeout_seconds=config.request_timeout_seconds,
             )
+        except asyncio.CancelledError:
+            await checking_msg.edit_text("🛑 Verificarea link-ului a fost anulată.", reply_markup=None)
+            return
         except OlxFetchError as exc:
             await checking_msg.edit_text(
                 f"❌ Nu am putut valida link-ul:\n<code>{html.escape(str(exc))}</code>",
                 parse_mode=ParseMode.HTML,
+                reply_markup=None,
             )
             return
         except Exception as exc:
@@ -527,6 +754,7 @@ def register_handlers(app: Application, db: Database, config: Config) -> None:
             await checking_msg.edit_text(
                 f"❌ Eroare neașteptată la verificarea link-ului:\n<code>{html.escape(str(exc))}</code>",
                 parse_mode=ParseMode.HTML,
+                reply_markup=None,
             )
             return
 
@@ -552,6 +780,7 @@ def register_handlers(app: Application, db: Database, config: Config) -> None:
             f"Am găsit <b>{result.total_elements}</b> anunțuri (am memorat <b>{len(result.ads)}</b> existente de pe pagina 1).\n"
             "Îți trimit mai jos 4 anunțuri exemplu cu poze și descriere, apoi primești notificări pentru fiecare anunț nou, modificare de preț sau reactualizare.",
             parse_mode=ParseMode.HTML,
+            reply_markup=None,
         )
 
         await send_sample_ads(context.bot, db, rec, result.ads, limit=4)
@@ -587,15 +816,40 @@ def register_handlers(app: Application, db: Database, config: Config) -> None:
         if (pending and pending.get("mode") == "awaiting_url") or (
             not pending and ("olx.ro/" in text.lower())
         ):
-            context.user_data.pop("pending", None)
+            popped = context.user_data.pop("pending", None)
+            await _clear_pending_prompt_button(context.bot, update.effective_chat.id, popped)
             await _handle_new_olx_url(update, context, text)
             return
 
+        if pending and pending.get("mode") == "awaiting_proxy_pool_add":
+            popped = context.user_data.pop("pending", None)
+            await _clear_pending_prompt_button(context.bot, update.effective_chat.id, popped)
+            try:
+                added, dupes, _ = pm.add_proxies(text)
+            except ValueError as exc:
+                prompt = await update.message.reply_text(
+                    f"⚠️ {html.escape(str(exc))}\n\nTrimite din nou unul sau mai multe proxy-uri (câte unul pe linie):",
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=_cancel_input_keyboard(),
+                )
+                context.user_data["pending"] = {"mode": "awaiting_proxy_pool_add", "prompt_msg_id": prompt.message_id}
+                return
+
+            note = f"✅ Adăugate: <b>{len(added)}</b>" + (f" (duplicate ignorate: {len(dupes)})" if dupes else "")
+            status_text, _ = _build_pool_status_text(pm)
+            await update.message.reply_text(
+                f"{note}\n\n{status_text}",
+                parse_mode=ParseMode.HTML,
+                reply_markup=_build_pool_keyboard(pm),
+            )
+            return
+
         if pending and pending.get("mode") == "awaiting_proxy":
-            context.user_data.pop("pending", None)
+            popped = context.user_data.pop("pending", None)
+            await _clear_pending_prompt_button(context.bot, update.effective_chat.id, popped)
             if text.lower() in {"off", "none", "clear", "direct", "disable"}:
                 db.set_setting("olx_proxy", "")
-                status_text, has_proxy = _build_proxy_status_text(db)
+                status_text, has_proxy = _build_proxy_status_text(db, pm)
                 await update.message.reply_text(
                     "✅ Proxy dezactivat (conexiune directă).\n\n" + status_text,
                     parse_mode=ParseMode.HTML,
@@ -604,17 +858,18 @@ def register_handlers(app: Application, db: Database, config: Config) -> None:
                 return
 
             try:
-                validated = validate_proxy_url(text)
+                validated = normalize_proxy_input(text)
             except ValueError as exc:
-                context.user_data["pending"] = {"mode": "awaiting_proxy"}
-                await update.message.reply_text(
-                    f"⚠️ {html.escape(str(exc))}\n\nTrimite din nou un URL valid sau /cancel.",
+                prompt = await update.message.reply_text(
+                    f"⚠️ {html.escape(str(exc))}\n\nTrimite din nou un URL valid:",
                     parse_mode=ParseMode.HTML,
+                    reply_markup=_cancel_input_keyboard(),
                 )
+                context.user_data["pending"] = {"mode": "awaiting_proxy", "prompt_msg_id": prompt.message_id}
                 return
 
             db.set_setting("olx_proxy", validated)
-            status_text, has_proxy = _build_proxy_status_text(db)
+            status_text, has_proxy = _build_proxy_status_text(db, pm)
             await update.message.reply_text(
                 f"✅ Proxy salvat: <code>{html.escape(mask_proxy_url(validated))}</code>\n"
                 "Se aplică imediat la următorul request.\n\n" + status_text,
@@ -626,7 +881,8 @@ def register_handlers(app: Application, db: Database, config: Config) -> None:
         if pending and pending.get("mode") == "awaiting_excluded":
             filter_id = int(pending["filter_id"])
             rec = db.get_filter(filter_id)
-            context.user_data.pop("pending", None)
+            popped = context.user_data.pop("pending", None)
+            await _clear_pending_prompt_button(context.bot, update.effective_chat.id, popped)
             if not rec or rec.chat_id != update.effective_chat.id:
                 await update.message.reply_text("⚠️ Filtrul nu mai există.")
                 return
@@ -747,28 +1003,60 @@ def register_handlers(app: Application, db: Database, config: Config) -> None:
                     pass
             return
 
+        if action == "canceltask" and len(parts) >= 2:
+            tid = parts[1]
+            entry = active_tasks.get(tid)
+            if entry and entry[0] == chat_id and not entry[1].done():
+                entry[1].cancel()
+                await query.answer("🛑 Anulez acțiunea...")
+            else:
+                await query.answer("Acțiunea s-a terminat deja.")
+                try:
+                    await query.edit_message_reply_markup(reply_markup=None)
+                except TelegramError:
+                    pass
+            return
+
+        if action == "cancelinput":
+            context.user_data.pop("pending", None)
+            await query.answer("❌ Anulat")
+            await query.edit_message_text("❌ Operațiune anulată.", reply_markup=None)
+            return
+
         await query.answer()
 
+        if action == "proxymenu":
+            context.user_data.pop("pending", None)
+            status_text, has_proxy = _build_proxy_status_text(db, pm)
+            await query.edit_message_text(
+                status_text,
+                parse_mode=ParseMode.HTML,
+                reply_markup=_build_proxy_keyboard(has_proxy),
+            )
+            return
+
         if action == "proxyset":
-            context.user_data["pending"] = {"mode": "awaiting_proxy"}
+            prompt_id = query.message.message_id if query.message else None
+            context.user_data["pending"] = {"mode": "awaiting_proxy", "prompt_msg_id": prompt_id}
             await query.edit_message_text(
                 "✏️ Trimite noul URL de proxy:\n\n"
                 "<b>Exemple:</b>\n"
-                "• <code>http://ip:port</code> (proxy HTTP / CONNECT pentru HTTPS)\n"
+                "• <code>ip:port</code> sau <code>http://ip:port</code>\n"
                 "• <code>https://ip:port</code> (proxy cu TLS propriu)\n"
                 "• <code>socks4://ip:port</code>\n"
                 "• <code>socks5://user:pass@ip:port</code>\n\n"
-                "<i>Trimite <code>off</code> pentru conexiune directă sau /cancel pentru anulare.</i>",
+                "<i>Trimite <code>off</code> pentru conexiune directă.</i>",
                 parse_mode=ParseMode.HTML,
+                reply_markup=_cancel_input_keyboard(),
             )
             return
 
         if action == "proxyoff":
             context.user_data.pop("pending", None)
             db.set_setting("olx_proxy", "")
-            status_text, has_proxy = _build_proxy_status_text(db)
+            status_text, has_proxy = _build_proxy_status_text(db, pm)
             await query.edit_message_text(
-                "✅ Proxy dezactivat (conexiune directă).\n\n" + status_text,
+                "✅ Proxy unic dezactivat (conexiune directă).\n\n" + status_text,
                 parse_mode=ParseMode.HTML,
                 reply_markup=_build_proxy_keyboard(has_proxy),
             )
@@ -776,20 +1064,168 @@ def register_handlers(app: Application, db: Database, config: Config) -> None:
 
         if action == "proxytest":
             proxy_url, _ = db.get_effective_proxy()
+            tid = uuid.uuid4().hex[:8]
             await query.edit_message_text(
                 f"🧪 Testez conexiunea către OLX.ro prin <code>{html.escape(mask_proxy_url(proxy_url))}</code>...",
                 parse_mode=ParseMode.HTML,
+                reply_markup=_cancel_task_keyboard(tid),
             )
-            ok, _, _, detail = await test_olx_connection(
-                proxy_url=proxy_url,
-                timeout=min(15, config.request_timeout_seconds),
-            )
+            try:
+                ok, _, _, detail = await _run_cancellable(
+                    chat_id,
+                    tid,
+                    test_olx_connection(
+                        proxy_url=proxy_url,
+                        timeout=min(15, config.request_timeout_seconds),
+                    ),
+                )
+            except asyncio.CancelledError:
+                status_text, has_proxy = _build_proxy_status_text(db, pm)
+                await query.edit_message_text(
+                    f"🛑 Test anulat.\n\n{status_text}",
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=_build_proxy_keyboard(has_proxy),
+                )
+                return
             badge = "✅" if ok else "❌"
-            status_text, has_proxy = _build_proxy_status_text(db)
+            status_text, has_proxy = _build_proxy_status_text(db, pm)
             await query.edit_message_text(
                 f"{badge} <b>Rezultat test:</b> <code>{html.escape(detail)}</code>\n\n{status_text}",
                 parse_mode=ParseMode.HTML,
                 reply_markup=_build_proxy_keyboard(has_proxy),
+            )
+            return
+
+        if action == "poolmenu":
+            context.user_data.pop("pending", None)
+            text, _ = _build_pool_status_text(pm)
+            await query.edit_message_text(
+                text,
+                parse_mode=ParseMode.HTML,
+                reply_markup=_build_pool_keyboard(pm),
+            )
+            return
+
+        if action == "pooltoggle":
+            st = pm.get_state()
+            pm.set_enabled(not st.enabled)
+            text, _ = _build_pool_status_text(pm)
+            await query.edit_message_text(
+                text,
+                parse_mode=ParseMode.HTML,
+                reply_markup=_build_pool_keyboard(pm),
+            )
+            return
+
+        if action == "pooladd":
+            prompt_id = query.message.message_id if query.message else None
+            context.user_data["pending"] = {"mode": "awaiting_proxy_pool_add", "prompt_msg_id": prompt_id}
+            await query.edit_message_text(
+                "➕ Trimite unul sau mai multe proxy-uri (câte unul pe linie sau separate prin virgulă):\n\n"
+                "<b>Exemple:</b>\n"
+                "<code>1.2.3.4:8080\n"
+                "http://5.6.7.8:3128\n"
+                "socks5://user:pass@9.10.11.12:1080</code>",
+                parse_mode=ParseMode.HTML,
+                reply_markup=_cancel_input_keyboard(),
+            )
+            return
+
+        if action == "pooldelmenu":
+            st = pm.get_state()
+            if not st.entries:
+                text, _ = _build_pool_status_text(pm)
+                await query.edit_message_text(
+                    text,
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=_build_pool_keyboard(pm),
+                )
+                return
+            rows = [
+                [
+                    InlineKeyboardButton(
+                        f"🗑 #{i + 1} {mask_proxy_url(e.url)[:45]}",
+                        callback_data=f"pooldel:{i + 1}",
+                    )
+                ]
+                for i, e in enumerate(st.entries)
+            ]
+            rows.append([InlineKeyboardButton("← Înapoi", callback_data="poolmenu")])
+            await query.edit_message_text(
+                "🗑 Alege proxy-ul pe care vrei să-l ștergi:",
+                reply_markup=InlineKeyboardMarkup(rows),
+            )
+            return
+
+        if action == "pooldel" and len(parts) >= 2 and parts[1].isdigit():
+            removed, _ = pm.remove_proxy_by_index(int(parts[1]))
+            note = (
+                f"🗑 Șters: <code>{html.escape(mask_proxy_url(removed.url))}</code>\n\n"
+                if removed
+                else ""
+            )
+            text, _ = _build_pool_status_text(pm)
+            await query.edit_message_text(
+                f"{note}{text}",
+                parse_mode=ParseMode.HTML,
+                reply_markup=_build_pool_keyboard(pm),
+            )
+            return
+
+        if action == "poolclearask":
+            await query.edit_message_text(
+                "🧹 Sigur vrei să golești toată lista de proxy-uri?",
+                reply_markup=InlineKeyboardMarkup(
+                    [
+                        [
+                            InlineKeyboardButton("✅ Da, golește", callback_data="poolclearok"),
+                            InlineKeyboardButton("❌ Anulează", callback_data="poolmenu"),
+                        ]
+                    ]
+                ),
+            )
+            return
+
+        if action == "poolclearok":
+            pm.clear_proxies()
+            text, _ = _build_pool_status_text(pm)
+            await query.edit_message_text(
+                f"🧹 Lista a fost golită.\n\n{text}",
+                parse_mode=ParseMode.HTML,
+                reply_markup=_build_pool_keyboard(pm),
+            )
+            return
+
+        if action == "pooltest":
+            tid = uuid.uuid4().hex[:8]
+            await query.edit_message_text(
+                "🧪 Testez lista de proxy-uri cu failover către OLX.ro...",
+                parse_mode=ParseMode.HTML,
+                reply_markup=_cancel_task_keyboard(tid),
+            )
+            try:
+                ok, _, _, detail = await _run_cancellable(
+                    chat_id,
+                    tid,
+                    test_olx_connection(
+                        timeout=min(15, config.request_timeout_seconds),
+                        proxy_manager=pm,
+                    ),
+                )
+            except asyncio.CancelledError:
+                text, _ = _build_pool_status_text(pm)
+                await query.edit_message_text(
+                    f"🛑 Test anulat.\n\n{text}",
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=_build_pool_keyboard(pm),
+                )
+                return
+            badge = "✅" if ok else "❌"
+            text, _ = _build_pool_status_text(pm)
+            await query.edit_message_text(
+                f"{badge} <b>Rezultat test:</b> <code>{html.escape(detail)}</code>\n\n{text}",
+                parse_mode=ParseMode.HTML,
+                reply_markup=_build_pool_keyboard(pm),
             )
             return
 
@@ -917,31 +1353,46 @@ def register_handlers(app: Application, db: Database, config: Config) -> None:
             )
 
         elif action == "check":
+            tid = uuid.uuid4().hex[:8]
+            cancel_kb = _cancel_task_keyboard(tid)
             await query.edit_message_text(
                 f"🔎 Verific <b>{html.escape(rec.name)}</b> pe OLX...",
                 parse_mode=ParseMode.HTML,
+                reply_markup=cancel_kb,
             )
             trace = FetchTrace()
+            cancelled = False
             try:
-                sent, err = await _run_with_slow_notice(
-                    check_filter_once(
-                        context.bot,
-                        db,
-                        rec,
-                        timeout=config.request_timeout_seconds,
-                        trace=trace,
+                sent, err = await _run_cancellable(
+                    chat_id,
+                    tid,
+                    _run_with_slow_notice(
+                        check_filter_once(
+                            context.bot,
+                            db,
+                            rec,
+                            timeout=config.request_timeout_seconds,
+                            trace=trace,
+                            proxy_manager=pm,
+                        ),
+                        query.edit_message_text,
+                        rec.name,
+                        trace,
+                        timeout_seconds=config.request_timeout_seconds,
+                        reply_markup=cancel_kb,
                     ),
-                    query.edit_message_text,
-                    rec.name,
-                    trace,
-                    timeout_seconds=config.request_timeout_seconds,
                 )
+            except asyncio.CancelledError:
+                cancelled = True
+                sent, err = 0, None
             except Exception as exc:
                 logger.exception("Unexpected error in button check for filter #%s", rec.id)
                 sent, err = 0, f"Eroare internă în etapa [{trace.stage}]: {exc}"
 
             updated = await asyncio.to_thread(db.get_filter, rec.id) or rec
-            if err:
+            if cancelled:
+                note = "🛑 Verificare anulată."
+            elif err:
                 note = f"⚠️ <b>Eroare ({trace.elapsed_seconds:.1f}s):</b> <code>{html.escape(err)}</code>"
             else:
                 timings = trace.format_timings()
@@ -982,6 +1433,7 @@ def register_handlers(app: Application, db: Database, config: Config) -> None:
     app.add_handler(CommandHandler("list", cmd_list))
     app.add_handler(CommandHandler("check", cmd_check))
     app.add_handler(CommandHandler("proxy", cmd_proxy))
+    app.add_handler(CommandHandler("proxies", cmd_proxies))
     app.add_handler(CommandHandler("stats", cmd_stats))
     app.add_handler(CommandHandler("clear", cmd_clear))
     app.add_handler(CallbackQueryHandler(handle_callback))

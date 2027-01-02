@@ -408,6 +408,7 @@ async def check_filter_once(
     filter_rec: FilterRecord,
     timeout: int = 25,
     trace: FetchTrace | None = None,
+    proxy_manager: object | None = None,
 ) -> tuple[int, str | None]:
     """Check one filter against OLX, notify on changes, and update DB.
 
@@ -416,14 +417,17 @@ async def check_filter_once(
     now = time.time()
     t = trace if trace is not None else FetchTrace()
     t.stage = "salvare DB"
-    proxy_url, _ = await asyncio.to_thread(db.get_effective_proxy)
+    if proxy_manager is None:
+        from proxy_manager import ProxyManager
+
+        proxy_manager = ProxyManager(db)
     try:
         result = await fetch_olx_search(
             filter_rec.fetch_url,
             timeout=timeout,
-            proxy_url=proxy_url,
             trace=t,
             api_url=filter_rec.api_url,
+            proxy_manager=proxy_manager,
         )
     except OlxFetchError as exc:
         err_msg = str(exc)

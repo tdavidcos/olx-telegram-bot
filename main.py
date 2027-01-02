@@ -15,6 +15,7 @@ from config import Config
 from db import Database
 from handlers import register_handlers
 from monitor import check_filter_once
+from proxy_manager import ProxyManager
 
 logger = logging.getLogger("olx_bot")
 
@@ -57,7 +58,12 @@ async def _start_health_server(port: int, db: Database, started_at: float) -> as
     return server
 
 
-async def _scheduler_loop(app: Application, db: Database, config: Config) -> None:
+async def _scheduler_loop(
+    app: Application,
+    db: Database,
+    config: Config,
+    proxy_manager: ProxyManager,
+) -> None:
     """Periodically check active filters according to each filter's interval_minutes."""
     logger.info("OLX scheduler started (tick=%ds).", config.scheduler_tick_seconds)
     while True:
@@ -78,7 +84,13 @@ async def _scheduler_loop(app: Application, db: Database, config: Config) -> Non
                 if idx > 0:
                     # Small random jitter between searches so requests stay polite
                     await asyncio.sleep(random.uniform(2.0, 5.0))
-                await check_filter_once(app.bot, db, rec, timeout=config.request_timeout_seconds)
+                await check_filter_once(
+                    app.bot,
+                    db,
+                    rec,
+                    timeout=config.request_timeout_seconds,
+                    proxy_manager=proxy_manager,
+                )
 
         except asyncio.CancelledError:
             logger.info("OLX scheduler stopped.")
@@ -98,6 +110,7 @@ def main() -> None:
     logging.getLogger("httpx").setLevel(logging.WARNING)
 
     db = Database(sqlite_path=config.sqlite_path, database_url=config.database_url)
+    proxy_manager = ProxyManager(db)
     logger.info("Database ready (%s).", "PostgreSQL" if db.is_postgres else f"SQLite: {config.sqlite_path}")
 
     started_at = time.time()
@@ -110,6 +123,7 @@ def main() -> None:
                 BotCommand("add", "Adaugă un filtru OLX de urmărit"),
                 BotCommand("check", "Verifică acum toate filtrele active"),
                 BotCommand("proxy", "Configurează sau testează proxy-ul"),
+                BotCommand("proxies", "Listă proxy-uri & rotație automată"),
                 BotCommand("stats", "Statistici și status bot"),
                 BotCommand("clear", "Șterge notificările recente (48h)"),
                 BotCommand("help", "Ajutor și instrucțiuni"),
@@ -117,7 +131,7 @@ def main() -> None:
         )
         if config.port is not None:
             bg_state["health_server"] = await _start_health_server(config.port, db, started_at)
-        bg_state["scheduler_task"] = asyncio.create_task(_scheduler_loop(app, db, config))
+        bg_state["scheduler_task"] = asyncio.create_task(_scheduler_loop(app, db, config, proxy_manager))
 
     async def post_shutdown(app: Application) -> None:
         task = bg_state.get("scheduler_task")
@@ -144,7 +158,7 @@ def main() -> None:
         .post_shutdown(post_shutdown)
         .build()
     )
-    register_handlers(app, db, config)
+    register_handlers(app, db, config, proxy_manager=proxy_manager)
     app.add_error_handler(error_handler)
 
     logger.info("Starting Telegram bot polling...")

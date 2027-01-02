@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import html as html_lib
 import json
+import logging
 import os
 import re
 import time
@@ -18,10 +19,13 @@ import httpx
 from httpx_socks import AsyncProxyTransport
 from python_socks import ProxyConnectionError, ProxyError, ProxyTimeoutError
 
+logger = logging.getLogger(__name__)
+
 ALLOWED_HOSTS = {"olx.ro", "www.olx.ro", "m.olx.ro"}
 HTTP_PROXY_SCHEMES = {"http", "https"}
 SOCKS_PROXY_SCHEMES = {"socks4", "socks4a", "socks5", "socks5h"}
 ALL_PROXY_SCHEMES = HTTP_PROXY_SCHEMES | SOCKS_PROXY_SCHEMES
+PROXY_FAILOVER_STATUSES = {403, 407, 429, 502, 503, 504}
 URL_REGEX = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
 MAX_PHOTOS_PER_AD = 8
 PHOTO_SIZE_REGEX = re.compile(r";s=(\d+)x(\d+)")
@@ -773,18 +777,17 @@ async def _stream_url(
         raise OlxFetchError(f"Eroare de rețea în etapa [{trace.stage}]: {exc}") from exc
 
 
-async def fetch_olx_search(
+async def _fetch_olx_with_single_proxy(
     fetch_url: str,
-    timeout: int = 25,
-    proxy_url: str | None = None,
-    trace: FetchTrace | None = None,
+    timeout: int,
+    effective_proxy: str,
+    t: FetchTrace,
     api_url: str = "",
 ) -> OlxSearchResult:
-    """Fetch OLX search results: tries lightweight /api/v1/offers JSON first, falls back to HTML if unavailable."""
-    effective_proxy = os.getenv("OLX_PROXY", "").strip() if proxy_url is None else proxy_url.strip()
-    t = trace if trace is not None else FetchTrace()
+    """Execute one OLX search attempt (JSON primary -> HTML fallback) using one specific proxy (or direct)."""
     t.proxy_label = mask_proxy_url(effective_proxy)
-    t.started_at = time.perf_counter()
+    t.bytes_received = 0
+    attempt_started = time.perf_counter()
 
     resolved_api_url = (api_url or "").strip() or derive_offers_api_url(fetch_url)
 
@@ -806,10 +809,8 @@ async def fetch_olx_search(
                 t.parse_ms = int((time.perf_counter() - t_parse0) * 1000)
                 return parsed
             except (json.JSONDecodeError, OlxFetchError):
-                # Fall through to HTML fallback if JSON shape is unexpected
                 pass
-        # If API endpoint returned non-200 (e.g. 403/404/5xx), fall back to HTML page using remaining timeout budget
-        remaining = max(8.0, timeout - t.elapsed_seconds)
+        remaining = max(8.0, timeout - (time.perf_counter() - attempt_started))
     else:
         remaining = float(timeout)
 
@@ -827,6 +828,8 @@ async def fetch_olx_search(
         raise OlxFetchError("OLX a limitat temporar cererile (HTTP 429).", status_code=429)
     if status_code == 403:
         raise OlxFetchError("Acces refuzat temporar de OLX (HTTP 403).", status_code=403)
+    if status_code == 407:
+        raise OlxFetchError("Proxy necesită autentificare (HTTP 407).", status_code=407)
     if status_code >= 400:
         raise OlxFetchError(f"OLX a răspuns cu eroarea HTTP {status_code}.", status_code=status_code)
 
@@ -837,22 +840,117 @@ async def fetch_olx_search(
     return parsed
 
 
-async def test_olx_connection(proxy_url: str = "", timeout: int = 15) -> tuple[bool, int | None, int, str]:
-    """Quickly test connectivity to OLX.ro using the given proxy (or direct if empty).
+async def fetch_olx_search(
+    fetch_url: str,
+    timeout: int = 25,
+    proxy_url: str | None = None,
+    trace: FetchTrace | None = None,
+    api_url: str = "",
+    proxy_manager: Any = None,
+) -> OlxSearchResult:
+    """Fetch OLX search results, with optional multi-proxy failover via ProxyManager."""
+    t = trace if trace is not None else FetchTrace()
+    t.started_at = time.perf_counter()
+
+    if proxy_manager is not None:
+        candidates, using_rotation = await asyncio.to_thread(proxy_manager.get_candidate_proxies)
+    else:
+        effective = os.getenv("OLX_PROXY", "").strip() if proxy_url is None else proxy_url.strip()
+        candidates, using_rotation = [effective], False
+
+    if not candidates:
+        candidates = [""]
+
+    last_error: OlxFetchError | None = None
+    total = len(candidates)
+
+    for attempt_idx, candidate in enumerate(candidates):
+        try:
+            result = await _fetch_olx_with_single_proxy(
+                fetch_url=fetch_url,
+                timeout=timeout,
+                effective_proxy=candidate,
+                t=t,
+                api_url=api_url,
+            )
+            if proxy_manager is not None and using_rotation and candidate:
+                await asyncio.to_thread(proxy_manager.mark_success, candidate, attempt_idx)
+            return result
+        except OlxFetchError as exc:
+            last_error = exc
+            if proxy_manager is not None and using_rotation and candidate:
+                await asyncio.to_thread(proxy_manager.mark_failure, candidate, str(exc))
+            # If using rotation pool and more proxies remain, try the next one automatically
+            if using_rotation and attempt_idx < total - 1:
+                logger.info(
+                    "Proxy %s failed (%s); failing over to candidate %d/%d.",
+                    mask_proxy_url(candidate),
+                    exc,
+                    attempt_idx + 2,
+                    total,
+                )
+                continue
+            break
+
+    if using_rotation:
+        raise OlxFetchError(
+            f"Toate proxy-urile din listă au eșuat ({total}/{total}). Ultima eroare: {last_error}",
+            status_code=last_error.status_code if last_error else None,
+        ) from last_error
+
+    assert last_error is not None
+    raise last_error
+
+
+async def test_olx_connection(
+    proxy_url: str = "",
+    timeout: int = 15,
+    proxy_manager: Any = None,
+) -> tuple[bool, int | None, int, str]:
+    """Quickly test connectivity to OLX.ro using a single proxy, direct connection, or ProxyManager rotation.
 
     Returns (ok, http_status, latency_ms, message).
     """
     t0 = time.perf_counter()
-    try:
-        async with _build_async_client(timeout=timeout, proxy_url=proxy_url) as client:
-            resp = await client.get("https://www.olx.ro/oferte/")
-        latency_ms = int((time.perf_counter() - t0) * 1000)
-        if resp.status_code == 200:
-            return True, 200, latency_ms, f"Conexiune OK (HTTP 200 în {latency_ms} ms)"
-        return False, resp.status_code, latency_ms, f"OLX a răspuns cu HTTP {resp.status_code} ({latency_ms} ms)"
-    except (ProxyTimeoutError, httpx.TimeoutException):
-        latency_ms = int((time.perf_counter() - t0) * 1000)
-        return False, None, latency_ms, f"Timeout după {latency_ms} ms"
-    except (ProxyError, ProxyConnectionError, httpx.ProxyError, httpx.HTTPError, ValueError, OSError) as exc:
-        latency_ms = int((time.perf_counter() - t0) * 1000)
-        return False, None, latency_ms, str(exc)
+    if proxy_manager is not None:
+        candidates, using_rotation = await asyncio.to_thread(proxy_manager.get_candidate_proxies)
+    else:
+        candidates, using_rotation = [proxy_url], False
+
+    last_detail = "Eroare necunoscută"
+    last_status: int | None = None
+    total = len(candidates)
+
+    for attempt_idx, candidate in enumerate(candidates):
+        t_one = time.perf_counter()
+        try:
+            async with _build_async_client(timeout=timeout, proxy_url=candidate) as client:
+                resp = await asyncio.wait_for(client.get("https://www.olx.ro/oferte/"), timeout=timeout)
+            one_ms = int((time.perf_counter() - t_one) * 1000)
+            total_ms = int((time.perf_counter() - t0) * 1000)
+            if resp.status_code == 200:
+                if proxy_manager is not None and using_rotation and candidate:
+                    await asyncio.to_thread(proxy_manager.mark_success, candidate, attempt_idx)
+                via = f" prin {mask_proxy_url(candidate)}" if candidate else " (Direct)"
+                return True, 200, total_ms, f"Conexiune OK{via} (HTTP 200 în {one_ms} ms)"
+            last_status = resp.status_code
+            last_detail = f"HTTP {resp.status_code} prin {mask_proxy_url(candidate)} ({one_ms} ms)"
+            if proxy_manager is not None and using_rotation and candidate:
+                await asyncio.to_thread(proxy_manager.mark_failure, candidate, last_detail)
+            if using_rotation and resp.status_code in PROXY_FAILOVER_STATUSES and attempt_idx < total - 1:
+                continue
+            break
+        except (asyncio.TimeoutError, ProxyTimeoutError, httpx.TimeoutException):
+            one_ms = int((time.perf_counter() - t_one) * 1000)
+            last_detail = f"Timeout după {one_ms} ms ({mask_proxy_url(candidate)})"
+            if proxy_manager is not None and using_rotation and candidate:
+                await asyncio.to_thread(proxy_manager.mark_failure, candidate, last_detail)
+        except (ProxyError, ProxyConnectionError, httpx.ProxyError, httpx.HTTPError, ValueError, OSError) as exc:
+            last_detail = f"{exc} ({mask_proxy_url(candidate)})"
+            if proxy_manager is not None and using_rotation and candidate:
+                await asyncio.to_thread(proxy_manager.mark_failure, candidate, last_detail)
+
+    total_ms = int((time.perf_counter() - t0) * 1000)
+    if using_rotation:
+        return False, last_status, total_ms, f"Toate proxy-urile din listă au eșuat ({total}/{total}). Ultima eroare: {last_detail}"
+    return False, last_status, total_ms, last_detail

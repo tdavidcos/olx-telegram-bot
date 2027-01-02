@@ -441,6 +441,139 @@ class TestChangeDetectionAndDb(unittest.TestCase):
         self.assertLessEqual(len(summary), 3800)
         self.assertIn("total)", summary)
 
+
+class TestProxyRotationManager(unittest.TestCase):
+    def setUp(self) -> None:
+        fd, self.db_path = tempfile.mkstemp(suffix=".db")
+        os.close(fd)
+        self.db = Database(sqlite_path=self.db_path)
+
+    def tearDown(self) -> None:
+        if os.path.exists(self.db_path):
+            os.remove(self.db_path)
+
+    def test_empty_pool_falls_back_to_single_or_direct(self) -> None:
+        from proxy_manager import ProxyManager
+
+        pm = ProxyManager(self.db)
+        pm.set_enabled(True)
+        # Empty list + no single proxy -> direct [""]
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("OLX_PROXY", None)
+            cands, using_rot = pm.get_candidate_proxies()
+            self.assertEqual(cands, [""])
+            self.assertFalse(using_rot)
+
+        # Empty list + single /proxy set -> single proxy
+        self.db.set_setting("olx_proxy", "http://10.0.0.1:8080")
+        cands2, using_rot2 = pm.get_candidate_proxies()
+        self.assertEqual(cands2, ["http://10.0.0.1:8080"])
+        self.assertFalse(using_rot2)
+
+    def test_single_valid_proxy_and_persistence(self) -> None:
+        import json as _json
+        from proxy_manager import ProxyManager
+
+        pm = ProxyManager(self.db)
+        added, dupes, _ = pm.add_proxies("1.2.3.4:8080")
+        self.assertEqual(added, ["http://1.2.3.4:8080"])
+        self.assertEqual(dupes, [])
+        pm.set_enabled(True)
+
+        # Reload a fresh ProxyManager instance to verify DB persistence across restarts
+        pm2 = ProxyManager(self.db)
+        cands, using_rot = pm2.get_candidate_proxies()
+        self.assertTrue(using_rot)
+        self.assertEqual(cands, ["http://1.2.3.4:8080"])
+
+        sample_json = _json.dumps({"data": [], "metadata": {"total_elements": 0}})
+
+        async def fake_stream(url, timeout, effective_proxy, trace, accept_json=False):
+            self.assertEqual(effective_proxy, "http://1.2.3.4:8080")
+            return 200, url, sample_json
+
+        with patch("olx._stream_url", side_effect=fake_stream):
+            res = asyncio.run(
+                fetch_olx_search(
+                    "https://www.olx.ro/oferte/q-test/",
+                    proxy_manager=pm2,
+                )
+            )
+        self.assertEqual(res.source, "json_api")
+        self.assertEqual(pm2.get_state().entries[0].status, "ok")
+
+    def test_invalid_proxy_then_valid_proxy_failover_and_cooldown(self) -> None:
+        import json as _json
+        from proxy_manager import ProxyManager
+
+        pm = ProxyManager(self.db, cooldown_seconds=60)
+        pm.add_proxies("bad.proxy:8080\nsocks5://user:pass@good.proxy:1080")
+        pm.set_enabled(True)
+
+        tried: list[str] = []
+        sample_json = _json.dumps({"data": [], "metadata": {"total_elements": 0}})
+
+        async def fake_stream(url, timeout, effective_proxy, trace, accept_json=False):
+            tried.append(effective_proxy)
+            if "bad.proxy" in effective_proxy:
+                raise OlxFetchError("Timeout proxy")
+            return 200, url, sample_json
+
+        with patch("olx._stream_url", side_effect=fake_stream):
+            res = asyncio.run(
+                fetch_olx_search(
+                    "https://www.olx.ro/oferte/q-test/",
+                    proxy_manager=pm,
+                )
+            )
+
+        self.assertEqual(res.source, "json_api")
+        self.assertEqual(tried, ["http://bad.proxy:8080", "socks5://user:pass@good.proxy:1080"])
+
+        st = pm.get_state()
+        self.assertEqual(st.entries[0].status, "failed")
+        self.assertTrue(st.entries[0].is_in_cooldown())
+        self.assertEqual(st.entries[1].status, "ok")
+        self.assertEqual(st.current_index, 1)
+
+        # Next candidate list should put the healthy sticky proxy FIRST and cooled-down proxy LAST
+        next_cands, _ = pm.get_candidate_proxies()
+        self.assertEqual(next_cands[0], "socks5://user:pass@good.proxy:1080")
+        self.assertEqual(next_cands[1], "http://bad.proxy:8080")
+
+    def test_all_proxies_invalid_returns_clear_error(self) -> None:
+        from proxy_manager import ProxyManager
+
+        pm = ProxyManager(self.db)
+        pm.add_proxies("bad1.proxy:8080, bad2.proxy:8080")
+        pm.set_enabled(True)
+
+        tried: list[str] = []
+
+        async def fake_stream(url, timeout, effective_proxy, trace, accept_json=False):
+            tried.append(effective_proxy)
+            raise OlxFetchError(f"Conexiune refuzată ({effective_proxy})")
+
+        with patch("olx._stream_url", side_effect=fake_stream):
+            with self.assertRaises(OlxFetchError) as ctx:
+                asyncio.run(
+                    fetch_olx_search(
+                        "https://www.olx.ro/oferte/q-test/",
+                        proxy_manager=pm,
+                    )
+                )
+
+        self.assertEqual(tried, ["http://bad1.proxy:8080", "http://bad2.proxy:8080"])
+        self.assertIn("Toate proxy-urile din listă au eșuat (2/2)", str(ctx.exception))
+        self.assertIn("bad2.proxy", str(ctx.exception))
+
+        # Test remove & clear operations
+        removed, st_after_del = pm.remove_proxy_by_index(1)
+        self.assertIsNotNone(removed)
+        self.assertEqual(len(st_after_del.entries), 1)
+        st_cleared = pm.clear_proxies()
+        self.assertEqual(len(st_cleared.entries), 0)
+
     def test_sample_ads_preview_prioritizes_non_promoted(self) -> None:
         ads = [
             _sample_ad(ad_id=10, title="Promovat 1", is_promoted=True),
