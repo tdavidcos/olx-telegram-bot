@@ -315,6 +315,13 @@ def register_handlers(app: Application, db: Database, config: Config) -> None:
                 parse_mode=ParseMode.HTML,
             )
             return
+        except Exception as exc:
+            logger.exception("Unexpected error validating OLX URL %s: %s", fetch_url, exc)
+            await checking_msg.edit_text(
+                f"❌ Eroare neașteptată la verificarea link-ului:\n<code>{html.escape(str(exc))}</code>",
+                parse_mode=ParseMode.HTML,
+            )
+            return
 
         rec = db.create_filter(
             chat_id=chat_id,
