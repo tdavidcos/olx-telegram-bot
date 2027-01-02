@@ -495,6 +495,7 @@ def register_handlers(app: Application, db: Database, config: Config) -> None:
             original_url=original_url,
             fetch_url=fetch_url,
             interval_minutes=config.default_interval_minutes,
+            api_url=result.api_url,
         )
         # Seed existing ads so the user is not flooded on first check
         db.upsert_seen_ads(rec.id, result.ads)

@@ -31,6 +31,7 @@ class FilterRecord:
     last_error: str
     consecutive_errors: int
     created_at: float
+    api_url: str = ""
 
 
 @dataclass
@@ -144,6 +145,7 @@ class Database:
                     name TEXT NOT NULL,
                     original_url TEXT NOT NULL,
                     fetch_url TEXT NOT NULL,
+                    api_url TEXT NOT NULL DEFAULT '',
                     interval_minutes INTEGER NOT NULL DEFAULT 10,
                     excluded_words TEXT NOT NULL DEFAULT '',
                     notify_updates INTEGER NOT NULL DEFAULT 1,
@@ -220,6 +222,7 @@ class Database:
         """Safely add new columns to existing SQLite or PostgreSQL databases."""
         migrations = [
             ("filters", "only_private", "INTEGER NOT NULL DEFAULT 0"),
+            ("filters", "api_url", "TEXT NOT NULL DEFAULT ''"),
             ("seen_ads", "initial_price_value", "DOUBLE PRECISION"),
             ("seen_ads", "initial_price_currency", "TEXT"),
             ("seen_ads", "initial_price_display", "TEXT NOT NULL DEFAULT ''"),
@@ -268,6 +271,7 @@ class Database:
             last_error=str(d["last_error"] or ""),
             consecutive_errors=int(d["consecutive_errors"] or 0),
             created_at=float(d["created_at"] or 0),
+            api_url=str(d.get("api_url") or ""),
         )
 
     @staticmethod
@@ -310,6 +314,7 @@ class Database:
         fetch_url: str,
         interval_minutes: int = 10,
         excluded_words: str = "",
+        api_url: str = "",
     ) -> FilterRecord:
         now = time.time()
         with self._conn() as conn:
@@ -319,12 +324,12 @@ class Database:
                     self._sql(
                         """
                         INSERT INTO filters
-                            (chat_id, name, original_url, fetch_url, interval_minutes, excluded_words, last_checked_at, created_at)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                            (chat_id, name, original_url, fetch_url, api_url, interval_minutes, excluded_words, last_checked_at, created_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                         RETURNING id
                         """
                     ),
-                    (chat_id, name, original_url, fetch_url, interval_minutes, excluded_words, now, now),
+                    (chat_id, name, original_url, fetch_url, api_url, interval_minutes, excluded_words, now, now),
                 )
                 row = cur.fetchone()
                 filter_id = int(row["id"])
@@ -332,10 +337,10 @@ class Database:
                 cur.execute(
                     """
                     INSERT INTO filters
-                        (chat_id, name, original_url, fetch_url, interval_minutes, excluded_words, last_checked_at, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        (chat_id, name, original_url, fetch_url, api_url, interval_minutes, excluded_words, last_checked_at, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
-                    (chat_id, name, original_url, fetch_url, interval_minutes, excluded_words, now, now),
+                    (chat_id, name, original_url, fetch_url, api_url, interval_minutes, excluded_words, now, now),
                 )
                 filter_id = int(cur.lastrowid)
 
@@ -367,6 +372,7 @@ class Database:
     def update_filter(self, filter_id: int, **fields: Any) -> None:
         allowed = {
             "name",
+            "api_url",
             "interval_minutes",
             "excluded_words",
             "notify_updates",

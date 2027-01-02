@@ -418,7 +418,13 @@ async def check_filter_once(
     t.stage = "salvare DB"
     proxy_url, _ = await asyncio.to_thread(db.get_effective_proxy)
     try:
-        result = await fetch_olx_search(filter_rec.fetch_url, timeout=timeout, proxy_url=proxy_url, trace=t)
+        result = await fetch_olx_search(
+            filter_rec.fetch_url,
+            timeout=timeout,
+            proxy_url=proxy_url,
+            trace=t,
+            api_url=filter_rec.api_url,
+        )
     except OlxFetchError as exc:
         err_msg = str(exc)
         new_err_count = filter_rec.consecutive_errors + 1
@@ -439,13 +445,14 @@ async def check_filter_once(
 
     await asyncio.to_thread(db.upsert_seen_ads, filter_rec.id, ads_to_upsert)
     await asyncio.to_thread(db.prune_old_seen_ads, filter_rec.id)
-    await asyncio.to_thread(
-        db.update_filter,
-        filter_rec.id,
-        last_checked_at=now,
-        last_error="",
-        consecutive_errors=0,
-    )
+    update_fields: dict[str, object] = {
+        "last_checked_at": now,
+        "last_error": "",
+        "consecutive_errors": 0,
+    }
+    if result.api_url and result.api_url != filter_rec.api_url:
+        update_fields["api_url"] = result.api_url
+    await asyncio.to_thread(db.update_filter, filter_rec.id, **update_fields)
 
     sent = 0
     for event in events:

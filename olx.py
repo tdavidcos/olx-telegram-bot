@@ -99,6 +99,8 @@ class OlxSearchResult:
     seo_title: str = ""
     params: dict[str, Any] = field(default_factory=dict)
     suggested_name: str = ""
+    api_url: str = ""
+    source: str = "html"
 
 
 def strip_diacritics(text: str) -> str:
@@ -383,6 +385,175 @@ def _parse_ad(raw: dict[str, Any]) -> OlxAd | None:
     )
 
 
+def build_offers_api_url(params: dict[str, Any]) -> str:
+    """Build a lightweight https://www.olx.ro/api/v1/offers?... URL from resolved OLX search params."""
+    if not params:
+        return ""
+    api_params: list[tuple[str, str]] = []
+    # Always start at page 1, newest-first, up to 40 offers
+    merged = dict(params)
+    merged["offset"] = 0
+    merged["limit"] = 40
+    merged["sort_by"] = "created_at:desc"
+    for k, v in merged.items():
+        if v is None or v == "":
+            continue
+        if isinstance(v, list):
+            for idx, item in enumerate(v):
+                api_params.append((f"{k}[{idx}]", str(item)))
+        elif isinstance(v, bool):
+            api_params.append((k, "true" if v else "false"))
+        else:
+            api_params.append((k, str(v)))
+    return f"https://www.olx.ro/api/v1/offers?{urlencode(api_params, safe=':')}"
+
+
+def derive_offers_api_url(olx_url: str) -> str:
+    """Best-effort conversion of a simple OLX search URL into /api/v1/offers?... when resolved params aren't cached."""
+    parsed = urlparse(olx_url)
+    segments = [unquote(s) for s in parsed.path.split("/") if s]
+    params: dict[str, Any] = {"offset": 0, "limit": 40, "sort_by": "created_at:desc"}
+
+    for seg in segments:
+        if seg.startswith("q-"):
+            params["query"] = seg[2:].replace("-", " ").strip()
+        else:
+            city_match = re.search(r"_(\d+)$", seg)
+            if city_match:
+                params["city_id"] = int(city_match.group(1))
+            elif seg.lower() not in {"oferte", "d"}:
+                # Category slug cannot be mapped to numeric category_id without HTML resolution
+                return ""
+
+    for k, v in parse_qsl(parsed.query, keep_blank_values=False):
+        if k == "search[dist]":
+            params["distance"] = v
+        elif k == "search[order]":
+            continue
+        elif k.startswith("search[") and k.endswith("]"):
+            inner = k[len("search[") : -1]
+            params[inner] = v
+
+    if "query" not in params and "city_id" not in params:
+        return ""
+    return build_offers_api_url(params)
+
+
+def _parse_api_offer(raw: dict[str, Any]) -> OlxAd | None:
+    """Parse a single offer object from https://www.olx.ro/api/v1/offers JSON."""
+    ad_id = raw.get("id")
+    if ad_id is None:
+        return None
+    try:
+        ad_id_int = int(ad_id)
+    except (TypeError, ValueError):
+        return None
+
+    title = str(raw.get("title") or "Fără titlu").strip()
+    url = str(raw.get("url") or "").strip()
+    if url.startswith("/"):
+        url = f"https://www.olx.ro{url}"
+
+    price_display = "Nespecificat"
+    price_value: float | None = None
+    price_currency: str | None = None
+    negotiable = False
+    item_condition = ""
+
+    for p in raw.get("params") or []:
+        if not isinstance(p, dict):
+            continue
+        key = str(p.get("key") or "")
+        val = p.get("value")
+        if key == "price" and isinstance(val, dict):
+            price_display = str(val.get("label") or "").strip() or price_display
+            if val.get("value") is not None:
+                try:
+                    price_value = float(val["value"])
+                except (TypeError, ValueError):
+                    price_value = None
+            price_currency = str(val.get("currency") or "") or None
+            negotiable = bool(val.get("negotiable", False))
+            if not price_display or price_display == "Nespecificat":
+                ptype = str(val.get("type") or "").lower()
+                if ptype == "free":
+                    price_display = "Gratuit"
+                elif ptype == "exchange":
+                    price_display = "Schimb"
+        elif key == "state":
+            if isinstance(val, dict) and val.get("label"):
+                item_condition = str(val["label"]).strip()
+            elif isinstance(val, str):
+                item_condition = val.strip()
+
+    loc = raw.get("location") or {}
+    city_name = (loc.get("city") or {}).get("name") if isinstance(loc.get("city"), dict) else None
+    region_name = (loc.get("region") or {}).get("name") if isinstance(loc.get("region"), dict) else None
+    loc_parts = [p for p in [region_name, city_name] if p]
+    location = ", ".join(dict.fromkeys(loc_parts)) if loc_parts else "România"
+
+    promo = raw.get("promotion") or {}
+    is_promoted = bool(promo.get("top_ad") or promo.get("highlighted"))
+    is_business = bool(raw.get("business", False))
+    delivery_rock = bool(((raw.get("delivery") or {}).get("rock") or {}).get("active", False))
+    safedeal_status = str((raw.get("safedeal") or {}).get("status") or "").lower()
+    has_olx_delivery = delivery_rock or safedeal_status == "active"
+
+    photo_urls = _extract_photos(raw)
+
+    return OlxAd(
+        ad_id=ad_id_int,
+        title=title,
+        url=url,
+        price_display=price_display,
+        price_value=price_value,
+        price_currency=price_currency,
+        negotiable=negotiable,
+        location=location,
+        created_time=str(raw.get("created_time") or ""),
+        last_refresh_time=str(raw.get("last_refresh_time") or ""),
+        is_promoted=is_promoted,
+        photo_url=photo_urls[0] if photo_urls else None,
+        description=str(raw.get("description") or ""),
+        photos=photo_urls,
+        item_condition=item_condition,
+        is_business=is_business,
+        has_olx_delivery=has_olx_delivery,
+    )
+
+
+def parse_offers_api_json(payload: dict[str, Any], source_url: str, api_url: str) -> OlxSearchResult:
+    """Parse JSON response from https://www.olx.ro/api/v1/offers."""
+    raw_ads = payload.get("data")
+    if not isinstance(raw_ads, list):
+        raise OlxFetchError("Răspuns JSON OLX invalid (lipsește câmpul 'data').")
+
+    ads: list[OlxAd] = []
+    seen_ids: set[int] = set()
+    for raw_ad in raw_ads:
+        if not isinstance(raw_ad, dict):
+            continue
+        ad = _parse_api_offer(raw_ad)
+        if ad and ad.ad_id not in seen_ids:
+            seen_ids.add(ad.ad_id)
+            ads.append(ad)
+
+    meta = payload.get("metadata") or {}
+    total_elements = int(meta.get("total_elements") or meta.get("visible_total_count") or len(ads))
+    parsed_q = dict(parse_qsl(urlparse(api_url).query))
+    suggested_name = build_filter_name(source_url, parsed_q, "")
+
+    return OlxSearchResult(
+        ads=ads,
+        total_elements=total_elements,
+        seo_title="",
+        params=parsed_q,
+        suggested_name=suggested_name,
+        api_url=api_url,
+        source="json_api",
+    )
+
+
 def parse_prerendered_state(html: str, source_url: str) -> OlxSearchResult:
     """Extract listings and metadata from OLX's embedded __PRERENDERED_STATE__ JSON."""
     match = PRERENDERED_MARKER_REGEX.search(html)
@@ -419,6 +590,7 @@ def parse_prerendered_state(html: str, source_url: str) -> OlxSearchResult:
     seo_title = str(seo.get("title") or "")
     total_elements = int(listing.get("totalElements") or len(ads))
     suggested_name = build_filter_name(source_url, params, seo_title)
+    api_url = build_offers_api_url(params)
 
     return OlxSearchResult(
         ads=ads,
@@ -426,6 +598,8 @@ def parse_prerendered_state(html: str, source_url: str) -> OlxSearchResult:
         seo_title=seo_title,
         params=params,
         suggested_name=suggested_name,
+        api_url=api_url,
+        source="html",
     )
 
 
@@ -517,13 +691,13 @@ class FetchTrace:
 
     def describe_bottleneck(self) -> str:
         using_proxy = self.proxy_label != "Direct (fără proxy)"
-        if self.stage == "conectare proxy / OLX":
+        if "conectare" in self.stage:
             return (
                 "Proxy-ul nu răspunde sau handshake-ul e blocat"
                 if using_proxy
                 else "OLX.ro sau rețeaua serverului răspunde greu"
             )
-        if self.stage == "descărcare pagină OLX":
+        if "descărcare" in self.stage:
             kb = self.bytes_received // 1024
             if using_proxy:
                 return f"Proxy lent la descărcare ({kb} KB primiți până acum)"
@@ -545,61 +719,109 @@ class FetchTrace:
         return " · ".join(parts)
 
 
-async def fetch_olx_search(
-    fetch_url: str,
-    timeout: int = 25,
-    proxy_url: str | None = None,
-    trace: FetchTrace | None = None,
-) -> OlxSearchResult:
-    """Fetch an OLX.ro search page asynchronously with a hard total timeout and stage tracing."""
-    effective_proxy = os.getenv("OLX_PROXY", "").strip() if proxy_url is None else proxy_url.strip()
-    t = trace if trace is not None else FetchTrace()
-    t.proxy_label = mask_proxy_url(effective_proxy)
-    t.started_at = time.perf_counter()
-    t.stage = "conectare proxy / OLX"
+async def _stream_url(
+    url: str,
+    timeout: float,
+    effective_proxy: str,
+    trace: FetchTrace,
+    accept_json: bool = False,
+) -> tuple[int, str, str]:
+    """Stream an HTTP GET request with hard total deadline and live trace updates."""
+    trace.stage = "conectare API JSON OLX" if accept_json else "conectare proxy / OLX"
 
     async def _do_http_fetch() -> tuple[int, str, str]:
-        async with _build_async_client(timeout=timeout, proxy_url=effective_proxy) as client:
+        async with _build_async_client(timeout=int(max(5, timeout)), proxy_url=effective_proxy) as client:
+            req_headers = {"Accept": "application/json, text/plain, */*"} if accept_json else None
             t_conn0 = time.perf_counter()
-            async with client.stream("GET", fetch_url) as resp:
-                t.connect_ms = int((time.perf_counter() - t_conn0) * 1000)
+            async with client.stream("GET", url, headers=req_headers) as resp:
+                trace.connect_ms = int((time.perf_counter() - t_conn0) * 1000)
                 status = resp.status_code
                 final_url = str(resp.url)
                 if status >= 400:
                     return status, final_url, ""
 
-                t.stage = "descărcare pagină OLX"
+                trace.stage = "descărcare JSON OLX" if accept_json else "descărcare pagină OLX"
                 t_dl0 = time.perf_counter()
                 chunks: list[bytes] = []
                 async for chunk in resp.aiter_bytes():
                     chunks.append(chunk)
-                    t.bytes_received += len(chunk)
-                t.download_ms = int((time.perf_counter() - t_dl0) * 1000)
+                    trace.bytes_received += len(chunk)
+                trace.download_ms = int((time.perf_counter() - t_dl0) * 1000)
                 encoding = resp.encoding or "utf-8"
                 body_text = b"".join(chunks).decode(encoding, errors="ignore")
                 return status, final_url, body_text
 
     try:
-        # Hard total deadline prevents stalled/dripping proxies from hanging forever
-        status_code, final_url, html_text = await asyncio.wait_for(_do_http_fetch(), timeout=timeout)
+        return await asyncio.wait_for(_do_http_fetch(), timeout=timeout)
     except (asyncio.TimeoutError, ProxyTimeoutError, httpx.TimeoutException) as exc:
         raise OlxFetchError(
-            f"Timeout total ({timeout}s) în etapa [{t.stage}]. "
-            f"Cauză: {t.describe_bottleneck()}. Conexiune: {t.proxy_label}."
+            f"Timeout total ({timeout:g}s) în etapa [{trace.stage}]. "
+            f"Cauză: {trace.describe_bottleneck()}. Conexiune: {trace.proxy_label}."
         ) from exc
     except (ProxyConnectionError, httpx.ConnectError) as exc:
         raise OlxFetchError(
-            f"Nu mă pot conecta în etapa [{t.stage}] ({t.proxy_label}): {exc}"
+            f"Nu mă pot conecta în etapa [{trace.stage}] ({trace.proxy_label}): {exc}"
         ) from exc
     except (ProxyError, httpx.ProxyError) as exc:
         raise OlxFetchError(
-            f"Eroare proxy ({t.proxy_label}): {exc}. "
+            f"Eroare proxy ({trace.proxy_label}): {exc}. "
             "Verifică schema (un proxy HTTP CONNECT pentru site-uri HTTPS folosește http://, nu https://)."
         ) from exc
     except ValueError as exc:
         raise OlxFetchError(f"Configurare proxy invalidă: {exc}") from exc
     except (httpx.HTTPError, OSError) as exc:
-        raise OlxFetchError(f"Eroare de rețea în etapa [{t.stage}]: {exc}") from exc
+        raise OlxFetchError(f"Eroare de rețea în etapa [{trace.stage}]: {exc}") from exc
+
+
+async def fetch_olx_search(
+    fetch_url: str,
+    timeout: int = 25,
+    proxy_url: str | None = None,
+    trace: FetchTrace | None = None,
+    api_url: str = "",
+) -> OlxSearchResult:
+    """Fetch OLX search results: tries lightweight /api/v1/offers JSON first, falls back to HTML if unavailable."""
+    effective_proxy = os.getenv("OLX_PROXY", "").strip() if proxy_url is None else proxy_url.strip()
+    t = trace if trace is not None else FetchTrace()
+    t.proxy_label = mask_proxy_url(effective_proxy)
+    t.started_at = time.perf_counter()
+
+    resolved_api_url = (api_url or "").strip() or derive_offers_api_url(fetch_url)
+
+    # 1. Primary path: lightweight OLX JSON offers API (~45-80 KB)
+    if resolved_api_url:
+        status_code, _, body_text = await _stream_url(
+            resolved_api_url,
+            timeout=timeout,
+            effective_proxy=effective_proxy,
+            trace=t,
+            accept_json=True,
+        )
+        if status_code == 200 and body_text:
+            t.stage = "parsare anunțuri (CPU)"
+            t_parse0 = time.perf_counter()
+            try:
+                payload = json.loads(body_text)
+                parsed = parse_offers_api_json(payload, source_url=fetch_url, api_url=resolved_api_url)
+                t.parse_ms = int((time.perf_counter() - t_parse0) * 1000)
+                return parsed
+            except (json.JSONDecodeError, OlxFetchError):
+                # Fall through to HTML fallback if JSON shape is unexpected
+                pass
+        # If API endpoint returned non-200 (e.g. 403/404/5xx), fall back to HTML page using remaining timeout budget
+        remaining = max(8.0, timeout - t.elapsed_seconds)
+    else:
+        remaining = float(timeout)
+
+    # 2. Fallback path: full HTML page (__PRERENDERED_STATE__), which also resolves exact api_url for next checks
+    t.bytes_received = 0
+    status_code, final_url, html_text = await _stream_url(
+        fetch_url,
+        timeout=remaining,
+        effective_proxy=effective_proxy,
+        trace=t,
+        accept_json=False,
+    )
 
     if status_code == 429:
         raise OlxFetchError("OLX a limitat temporar cererile (HTTP 429).", status_code=429)
@@ -608,7 +830,6 @@ async def fetch_olx_search(
     if status_code >= 400:
         raise OlxFetchError(f"OLX a răspuns cu eroarea HTTP {status_code}.", status_code=status_code)
 
-    # Offload CPU-heavy 4MB HTML / JSON parsing to a worker thread so Telegram's event loop stays instant
     t.stage = "parsare anunțuri (CPU)"
     t_parse0 = time.perf_counter()
     parsed = await asyncio.to_thread(parse_prerendered_state, html_text, final_url)

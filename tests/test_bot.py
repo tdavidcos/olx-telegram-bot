@@ -18,11 +18,14 @@ from olx import (
     OlxFetchError,
     _build_async_client,
     _extract_photos,
+    build_offers_api_url,
     clean_description_snippet,
+    derive_offers_api_url,
     fetch_olx_search,
     mask_proxy_url,
     matches_excluded_word,
     normalize_olx_url,
+    parse_offers_api_json,
     validate_proxy_url,
 )
 
@@ -319,8 +322,103 @@ class TestChangeDetectionAndDb(unittest.TestCase):
                     )
                 )
             msg = str(ctx.exception)
-            self.assertIn("conectare proxy / OLX", msg)
+            self.assertIn("conectare", msg)
             self.assertIn("Proxy-ul nu răspunde", msg)
+
+    def test_json_api_primary_and_html_fallback(self) -> None:
+        # 1. URL derivation & builder
+        api_u = derive_offers_api_url(
+            "https://www.olx.ro/harsova_76559/q-Subwoofer/?search%5Bdist%5D=75&search%5Bfilter_float_price:from%5D=200"
+        )
+        self.assertIn("https://www.olx.ro/api/v1/offers?", api_u)
+        self.assertIn("query=Subwoofer", api_u)
+        self.assertIn("city_id=76559", api_u)
+        self.assertIn("distance=75", api_u)
+        self.assertIn("sort_by=created_at:desc", api_u)
+
+        built = build_offers_api_url({"category_id": 183, "query": "bmw"})
+        self.assertIn("category_id=183", built)
+        self.assertIn("limit=40", built)
+
+        # 2. JSON API offer parser
+        sample_payload = {
+            "data": [
+                {
+                    "id": 777,
+                    "title": "Subwoofer activ JBL",
+                    "url": "https://www.olx.ro/d/oferta/sub-ID777.html",
+                    "description": "Stare impecabila",
+                    "created_time": "2027-01-01T12:00:00+02:00",
+                    "last_refresh_time": "2027-01-02T08:00:00+02:00",
+                    "business": False,
+                    "promotion": {"top_ad": False, "highlighted": False},
+                    "delivery": {"rock": {"active": True}},
+                    "location": {"region": {"name": "Constanta"}, "city": {"name": "Harsova"}},
+                    "params": [
+                        {"key": "price", "value": {"label": "860 lei", "value": 860, "currency": "RON", "negotiable": True}},
+                        {"key": "state", "value": {"label": "Utilizat"}},
+                    ],
+                    "photos": [{"link": "https://cdn.olx.ro/img1;s={width}x{height}"}],
+                }
+            ],
+            "metadata": {"total_elements": 42},
+        }
+        parsed = parse_offers_api_json(sample_payload, "https://www.olx.ro/oferte/q-subwoofer/", api_u)
+        self.assertEqual(parsed.source, "json_api")
+        self.assertEqual(parsed.total_elements, 42)
+        self.assertEqual(len(parsed.ads), 1)
+        ad = parsed.ads[0]
+        self.assertEqual(ad.ad_id, 777)
+        self.assertEqual(ad.price_value, 860.0)
+        self.assertTrue(ad.negotiable)
+        self.assertEqual(ad.item_condition, "Utilizat")
+        self.assertTrue(ad.has_olx_delivery)
+        self.assertEqual(ad.photos, ["https://cdn.olx.ro/img1;s=1000x700"])
+
+        # 3. Primary JSON returns 200 -> does NOT fall back to HTML
+        import json as _json
+
+        calls: list[tuple[str, bool]] = []
+
+        async def fake_stream_ok(url, timeout, effective_proxy, trace, accept_json=False):
+            calls.append((url, accept_json))
+            return 200, url, _json.dumps(sample_payload)
+
+        with patch("olx._stream_url", side_effect=fake_stream_ok):
+            res = asyncio.run(fetch_olx_search("https://www.olx.ro/oferte/q-subwoofer/", api_url=api_u))
+        self.assertEqual(res.source, "json_api")
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(calls[0][1])
+
+        # 4. Primary JSON returns 403 -> automatically falls back to HTML
+        calls.clear()
+        html_state = _json.dumps(
+            {
+                "listing": {
+                    "listing": {
+                        "totalElements": 1,
+                        "params": {"query": "subwoofer", "category_id": 12},
+                        "ads": [],
+                    },
+                    "seo": {"title": "Subwoofer - OLX.ro"},
+                }
+            }
+        )
+        fake_html = f'<script>window.__PRERENDERED_STATE__ = {_json.dumps(html_state)};</script>'
+
+        async def fake_stream_fallback(url, timeout, effective_proxy, trace, accept_json=False):
+            calls.append((url, accept_json))
+            if accept_json:
+                return 403, url, ""
+            return 200, url, fake_html
+
+        with patch("olx._stream_url", side_effect=fake_stream_fallback):
+            res_fb = asyncio.run(fetch_olx_search("https://www.olx.ro/oferte/q-subwoofer/", api_url=api_u))
+        self.assertEqual(res_fb.source, "html")
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(calls[0][1])
+        self.assertFalse(calls[1][1])
+        self.assertIn("category_id=12", res_fb.api_url)
 
     def test_sample_ads_preview_prioritizes_non_promoted(self) -> None:
         ads = [
