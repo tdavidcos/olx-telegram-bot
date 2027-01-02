@@ -10,7 +10,7 @@ from typing import Any
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto, Update
 from telegram.constants import ParseMode
-from telegram.error import TelegramError
+from telegram.error import RetryAfter, TelegramError, TimedOut
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -244,7 +244,7 @@ def register_handlers(app: Application, db: Database, config: Config) -> None:
 
         context.user_data.pop("pending", None)
         chat_id = update.effective_chat.id
-        items = db.list_filters(chat_id=chat_id)
+        items = await asyncio.to_thread(db.list_filters, chat_id=chat_id)
         if not items:
             await update.message.reply_text(
                 "Nu ai încă niciun filtru salvat.\nFolosește /add ca să adaugi primul link de căutare OLX!"
@@ -257,13 +257,28 @@ def register_handlers(app: Application, db: Database, config: Config) -> None:
             parse_mode=ParseMode.HTML,
         )
 
-        for rec in items:
-            await update.message.reply_text(
-                _build_filter_summary_text(rec),
-                parse_mode=ParseMode.HTML,
-                reply_markup=_build_filter_keyboard(rec),
-                disable_web_page_preview=True,
-            )
+        for idx, rec in enumerate(items):
+            if idx > 0:
+                await asyncio.sleep(0.08)
+            for attempt in range(2):
+                try:
+                    await update.message.reply_text(
+                        _build_filter_summary_text(rec),
+                        parse_mode=ParseMode.HTML,
+                        reply_markup=_build_filter_keyboard(rec),
+                        disable_web_page_preview=True,
+                    )
+                    break
+                except RetryAfter as exc:
+                    await asyncio.sleep(float(exc.retry_after) + 0.5)
+                except TimedOut:
+                    if attempt == 0:
+                        await asyncio.sleep(1.0)
+                    else:
+                        logger.warning("Timed out sending /list card for filter #%s", rec.id)
+                except TelegramError as exc:
+                    logger.warning("Failed sending /list card for filter #%s: %s", rec.id, exc)
+                    break
 
     async def cmd_check(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not _is_authorized(update, config):

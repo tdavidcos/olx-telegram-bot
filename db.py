@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import threading
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -58,26 +59,63 @@ class Database:
         self.database_url = database_url.strip()
         self.sqlite_path = sqlite_path
         self.is_postgres = self.database_url.startswith(("postgres://", "postgresql://"))
+        self._pg_lock = threading.RLock()
+        self._pg_conn: Any = None
         self._init_schema()
+
+    def _open_pg_conn(self) -> Any:
+        import psycopg
+        from psycopg.rows import dict_row
+
+        url = self.database_url
+        if url.startswith("postgres://"):
+            url = "postgresql://" + url[len("postgres://") :]
+        return psycopg.connect(url, row_factory=dict_row, connect_timeout=15)
+
+    def _get_pg_conn(self) -> Any:
+        if self._pg_conn is not None and not getattr(self._pg_conn, "closed", True):
+            try:
+                # Lightweight liveness check only if connection might have gone idle
+                return self._pg_conn
+            except Exception:
+                pass
+        self._pg_conn = self._open_pg_conn()
+        return self._pg_conn
+
+    def _reset_pg_conn(self) -> None:
+        if self._pg_conn is not None:
+            try:
+                self._pg_conn.close()
+            except Exception:
+                pass
+            self._pg_conn = None
 
     @contextmanager
     def _conn(self) -> Iterator[Any]:
         if self.is_postgres:
             import psycopg
-            from psycopg.rows import dict_row
 
-            url = self.database_url
-            if url.startswith("postgres://"):
-                url = "postgresql://" + url[len("postgres://") :]
-            conn = psycopg.connect(url, row_factory=dict_row)
-            try:
-                yield conn
-                conn.commit()
-            except Exception:
-                conn.rollback()
-                raise
-            finally:
-                conn.close()
+            with self._pg_lock:
+                conn = self._get_pg_conn()
+                try:
+                    # Verify connection is still alive before handing it out (Neon closes idle sockets)
+                    conn.execute("SELECT 1")
+                except (psycopg.OperationalError, psycopg.InterfaceError):
+                    self._reset_pg_conn()
+                    conn = self._get_pg_conn()
+
+                try:
+                    yield conn
+                    conn.commit()
+                except (psycopg.OperationalError, psycopg.InterfaceError):
+                    self._reset_pg_conn()
+                    raise
+                except Exception:
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        self._reset_pg_conn()
+                    raise
         else:
             conn = sqlite3.connect(self.sqlite_path, timeout=30)
             conn.row_factory = sqlite3.Row

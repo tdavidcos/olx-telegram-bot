@@ -412,13 +412,14 @@ async def check_filter_once(
     Returns (notifications_sent, error_message_or_none).
     """
     now = time.time()
-    proxy_url, _ = db.get_effective_proxy()
+    proxy_url, _ = await asyncio.to_thread(db.get_effective_proxy)
     try:
         result = await fetch_olx_search(filter_rec.fetch_url, timeout=timeout, proxy_url=proxy_url)
     except OlxFetchError as exc:
         err_msg = str(exc)
         new_err_count = filter_rec.consecutive_errors + 1
-        db.update_filter(
+        await asyncio.to_thread(
+            db.update_filter,
             filter_rec.id,
             last_checked_at=now,
             last_error=err_msg,
@@ -427,12 +428,13 @@ async def check_filter_once(
         logger.warning("Filter #%s (%s) check failed (#%s): %s", filter_rec.id, filter_rec.name, new_err_count, err_msg)
         return 0, err_msg
 
-    seen_map = db.get_seen_ads_map(filter_rec.id)
+    seen_map = await asyncio.to_thread(db.get_seen_ads_map, filter_rec.id)
     events, ads_to_upsert = detect_changes(filter_rec, result.ads, seen_map)
 
-    db.upsert_seen_ads(filter_rec.id, ads_to_upsert)
-    db.prune_old_seen_ads(filter_rec.id)
-    db.update_filter(
+    await asyncio.to_thread(db.upsert_seen_ads, filter_rec.id, ads_to_upsert)
+    await asyncio.to_thread(db.prune_old_seen_ads, filter_rec.id)
+    await asyncio.to_thread(
+        db.update_filter,
         filter_rec.id,
         last_checked_at=now,
         last_error="",

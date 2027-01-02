@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import html as html_lib
 import json
 import os
@@ -532,7 +533,8 @@ async def fetch_olx_search(
     if resp.status_code >= 400:
         raise OlxFetchError(f"OLX a răspuns cu eroarea HTTP {resp.status_code}.", status_code=resp.status_code)
 
-    return parse_prerendered_state(resp.text, str(resp.url))
+    # Offload CPU-heavy 4MB HTML / JSON parsing to a worker thread so Telegram's event loop stays instant
+    return await asyncio.to_thread(parse_prerendered_state, resp.text, str(resp.url))
 
 
 async def test_olx_connection(proxy_url: str = "", timeout: int = 15) -> tuple[bool, int | None, int, str]:

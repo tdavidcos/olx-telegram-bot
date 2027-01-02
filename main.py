@@ -25,11 +25,12 @@ async def _start_health_server(port: int, db: Database, started_at: float) -> as
     async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
             await asyncio.wait_for(reader.read(1024), timeout=5)
+            active_count = len(await asyncio.to_thread(db.list_filters, only_active=True))
             payload = json.dumps(
                 {
                     "status": "ok",
                     "uptime_seconds": int(time.time() - started_at),
-                    "active_filters": len(db.list_filters(only_active=True)),
+                    "active_filters": active_count,
                     "database": "postgres" if db.is_postgres else "sqlite",
                 }
             ).encode("utf-8")
@@ -62,7 +63,7 @@ async def _scheduler_loop(app: Application, db: Database, config: Config) -> Non
     while True:
         try:
             now = time.time()
-            active_filters = db.list_filters(only_active=True)
+            active_filters = await asyncio.to_thread(db.list_filters, only_active=True)
             due_filters = []
             for rec in active_filters:
                 # Apply exponential backoff when consecutive errors happen (e.g., temporary 429)
@@ -131,14 +132,20 @@ def main() -> None:
             server.close()
             await server.wait_closed()
 
+    async def error_handler(update: object, context: object) -> None:
+        err = getattr(context, "error", None)
+        logger.warning("Telegram handler error: %s", err)
+
     app = (
         Application.builder()
         .token(config.telegram_bot_token)
+        .concurrent_updates(True)
         .post_init(post_init)
         .post_shutdown(post_shutdown)
         .build()
     )
     register_handlers(app, db, config)
+    app.add_error_handler(error_handler)
 
     logger.info("Starting Telegram bot polling...")
     app.run_polling(drop_pending_updates=False)
