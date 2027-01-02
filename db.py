@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import time
 from contextlib import contextmanager
@@ -157,6 +158,15 @@ class Database:
                     parent_message_id BIGINT NOT NULL,
                     child_message_id BIGINT NOT NULL,
                     PRIMARY KEY (chat_id, parent_message_id, child_message_id)
+                )
+                """
+            )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL DEFAULT '',
+                    updated_at DOUBLE PRECISION NOT NULL
                 )
                 """
             )
@@ -522,3 +532,43 @@ class Database:
                 (chat_id, parent_message_id),
             )
             return ids
+
+    def get_setting(self, key: str) -> str | None:
+        with self._conn() as conn:
+            cur = conn.cursor()
+            cur.execute(self._sql("SELECT value FROM settings WHERE key = ?"), (key,))
+            row = cur.fetchone()
+            return str(row["value"]) if row else None
+
+    def set_setting(self, key: str, value: str) -> None:
+        now = time.time()
+        with self._conn() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                self._sql(
+                    """
+                    INSERT INTO settings (key, value, updated_at)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT (key) DO UPDATE SET
+                        value = EXCLUDED.value,
+                        updated_at = EXCLUDED.updated_at
+                    """
+                ),
+                (key, value, now),
+            )
+
+    def delete_setting(self, key: str) -> None:
+        with self._conn() as conn:
+            cur = conn.cursor()
+            cur.execute(self._sql("DELETE FROM settings WHERE key = ?"), (key,))
+
+    def get_effective_proxy(self) -> tuple[str, str]:
+        """Return (proxy_url, source_label). DB setting overrides OLX_PROXY env var."""
+        db_val = self.get_setting("olx_proxy")
+        if db_val is not None:
+            cleaned = db_val.strip()
+            return cleaned, ("bot (/proxy)" if cleaned else "direct (/proxy off)")
+        env_val = os.getenv("OLX_PROXY", "").strip()
+        if env_val:
+            return env_val, "env (OLX_PROXY)"
+        return "", "direct"

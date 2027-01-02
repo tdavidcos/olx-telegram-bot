@@ -2,19 +2,28 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import tempfile
 import unittest
+from unittest.mock import AsyncMock, patch
+
+from python_socks import ProxyError
 
 from db import Database
 from monitor import build_ad_keyboard, detect_changes, format_event_message, format_sample_ads_message
 from olx import (
     InvalidOlxUrlError,
     OlxAd,
+    OlxFetchError,
+    _build_async_client,
     _extract_photos,
     clean_description_snippet,
+    fetch_olx_search,
+    mask_proxy_url,
     matches_excluded_word,
     normalize_olx_url,
+    validate_proxy_url,
 )
 
 
@@ -239,6 +248,48 @@ class TestChangeDetectionAndDb(unittest.TestCase):
         popped = self.db.pop_related_messages(12345, 500)
         self.assertEqual(sorted(popped), [501, 502, 503])
         self.assertEqual(self.db.pop_related_messages(12345, 500), [])
+
+    def test_proxy_settings_and_routing(self) -> None:
+        # DB setting overrides OLX_PROXY env var
+        with patch.dict(os.environ, {"OLX_PROXY": "socks5://1.2.3.4:1080"}):
+            url, src = self.db.get_effective_proxy()
+            self.assertEqual(url, "socks5://1.2.3.4:1080")
+            self.assertIn("OLX_PROXY", src)
+
+            self.db.set_setting("olx_proxy", "https://user:secret@5.6.7.8:8443")
+            url2, src2 = self.db.get_effective_proxy()
+            self.assertEqual(url2, "https://user:secret@5.6.7.8:8443")
+            self.assertIn("/proxy", src2)
+            self.assertEqual(mask_proxy_url(url2), "https://user:***@5.6.7.8:8443")
+
+            # Explicit off overrides env var
+            self.db.set_setting("olx_proxy", "")
+            url3, _ = self.db.get_effective_proxy()
+            self.assertEqual(url3, "")
+
+        # Validate schemes and build clients for http, https, socks4, socks5
+        for good in [
+            "http://127.0.0.1:8080",
+            "https://127.0.0.1:8443",
+            "socks4://127.0.0.1:1080",
+            "socks5://user:pass@127.0.0.1:1080",
+        ]:
+            self.assertEqual(validate_proxy_url(good), good)
+            client = _build_async_client(timeout=10, proxy_url=good)
+            asyncio.run(client.aclose())
+
+        with self.assertRaises(ValueError):
+            validate_proxy_url("ftp://127.0.0.1:21")
+
+    def test_proxy_error_converted_to_olx_fetch_error(self) -> None:
+        fake_client = AsyncMock()
+        fake_client.__aenter__.return_value = fake_client
+        fake_client.get.side_effect = ProxyError("Invalid proxy response")
+
+        with patch("olx._build_async_client", return_value=fake_client):
+            with self.assertRaises(OlxFetchError) as ctx:
+                asyncio.run(fetch_olx_search("https://www.olx.ro/oferte/", proxy_url="http://127.0.0.1:8080"))
+            self.assertIn("Invalid proxy response", str(ctx.exception))
 
     def test_sample_ads_preview_prioritizes_non_promoted(self) -> None:
         ads = [

@@ -6,6 +6,7 @@ import html as html_lib
 import json
 import os
 import re
+import time
 import unicodedata
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -14,8 +15,12 @@ from urllib.parse import parse_qsl, unquote, urlencode, urlparse, urlunparse
 
 import httpx
 from httpx_socks import AsyncProxyTransport
+from python_socks import ProxyConnectionError, ProxyError, ProxyTimeoutError
 
 ALLOWED_HOSTS = {"olx.ro", "www.olx.ro", "m.olx.ro"}
+HTTP_PROXY_SCHEMES = {"http", "https"}
+SOCKS_PROXY_SCHEMES = {"socks4", "socks4a", "socks5", "socks5h"}
+ALL_PROXY_SCHEMES = HTTP_PROXY_SCHEMES | SOCKS_PROXY_SCHEMES
 URL_REGEX = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
 MAX_PHOTOS_PER_AD = 8
 PHOTO_SIZE_REGEX = re.compile(r";s=(\d+)x(\d+)")
@@ -432,22 +437,92 @@ def parse_iso_timestamp(ts: str) -> datetime | None:
         return None
 
 
-async def fetch_olx_search(fetch_url: str, timeout: int = 25) -> OlxSearchResult:
+def validate_proxy_url(raw: str) -> str:
+    """Validate and normalize a proxy URL (http, https, socks4, socks4a, socks5, socks5h)."""
+    url = (raw or "").strip()
+    if not url:
+        raise ValueError("URL-ul proxy este gol.")
+
+    parsed = urlparse(url)
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ALL_PROXY_SCHEMES:
+        raise ValueError(
+            f"Schemă proxy nesuportată: '{scheme or 'lipsă'}'. "
+            "Folosește una dintre: http://, https://, socks4://, socks5:// (ex: http://ip:port sau socks5://ip:port)."
+        )
+    if not parsed.hostname:
+        raise ValueError("Proxy-ul trebuie să conțină un host/IP valid (ex: http://1.2.3.4:8080).")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("Portul proxy-ului este invalid (trebuie să fie un număr între 1 și 65535).") from exc
+    if port is not None and not (1 <= port <= 65535):
+        raise ValueError("Portul proxy-ului trebuie să fie între 1 și 65535.")
+
+    return url
+
+
+def mask_proxy_url(proxy_url: str) -> str:
+    """Hide password in proxy URLs before displaying in Telegram or logs."""
+    if not proxy_url:
+        return "Direct (fără proxy)"
+    parsed = urlparse(proxy_url)
+    if parsed.password is None:
+        return proxy_url
+    user = parsed.username or ""
+    host = parsed.hostname or ""
+    port = f":{parsed.port}" if parsed.port else ""
+    return f"{parsed.scheme}://{user}:***@{host}{port}"
+
+
+def _build_async_client(timeout: int = 25, proxy_url: str = "") -> httpx.AsyncClient:
+    """Build an httpx.AsyncClient using native httpx proxy for HTTP/HTTPS and httpx-socks for SOCKS."""
+    cleaned = (proxy_url or "").strip()
+    common_kwargs: dict[str, Any] = {
+        "headers": DEFAULT_HEADERS,
+        "follow_redirects": True,
+        "timeout": httpx.Timeout(timeout),
+        "trust_env": False,
+    }
+    if not cleaned:
+        return httpx.AsyncClient(**common_kwargs)
+
+    validated = validate_proxy_url(cleaned)
+    scheme = urlparse(validated).scheme.lower()
+    if scheme in HTTP_PROXY_SCHEMES:
+        # httpx supports http:// (including HTTPS tunneling via CONNECT) and https:// (TLS-to-proxy) natively.
+        return httpx.AsyncClient(**common_kwargs, proxy=validated)
+
+    # SOCKS4 / SOCKS4a / SOCKS5 / SOCKS5h via httpx-socks
+    transport = AsyncProxyTransport.from_url(validated)
+    return httpx.AsyncClient(**common_kwargs, transport=transport)
+
+
+async def fetch_olx_search(
+    fetch_url: str,
+    timeout: int = 25,
+    proxy_url: str | None = None,
+) -> OlxSearchResult:
     """Fetch an OLX.ro search page asynchronously and return parsed results."""
-    proxy_url = os.getenv("OLX_PROXY", "").strip()
-    transport = AsyncProxyTransport.from_url(proxy_url) if proxy_url else None
+    effective_proxy = os.getenv("OLX_PROXY", "").strip() if proxy_url is None else proxy_url.strip()
 
     try:
-        async with httpx.AsyncClient(
-            headers=DEFAULT_HEADERS,
-            follow_redirects=True,
-            timeout=httpx.Timeout(timeout),
-            transport=transport,
-        ) as client:
+        async with _build_async_client(timeout=timeout, proxy_url=effective_proxy) as client:
             resp = await client.get(fetch_url)
-    except httpx.TimeoutException as exc:
-        raise OlxFetchError("Timeout la conectarea către OLX.ro.") from exc
-    except httpx.HTTPError as exc:
+    except (ProxyTimeoutError, httpx.TimeoutException) as exc:
+        via = f" prin proxy ({mask_proxy_url(effective_proxy)})" if effective_proxy else ""
+        raise OlxFetchError(f"Timeout la conectarea{via} către OLX.ro.") from exc
+    except (ProxyConnectionError, httpx.ConnectError) as exc:
+        via = f" la proxy ({mask_proxy_url(effective_proxy)})" if effective_proxy else " la OLX.ro"
+        raise OlxFetchError(f"Nu mă pot conecta{via}: {exc}") from exc
+    except (ProxyError, httpx.ProxyError) as exc:
+        raise OlxFetchError(
+            f"Eroare proxy: {exc}. "
+            "Verifică schema (un proxy HTTP CONNECT pentru site-uri HTTPS folosește http://, nu https://)."
+        ) from exc
+    except ValueError as exc:
+        raise OlxFetchError(f"Configurare proxy invalidă: {exc}") from exc
+    except (httpx.HTTPError, OSError) as exc:
         raise OlxFetchError(f"Eroare de rețea la OLX.ro: {exc}") from exc
 
     if resp.status_code == 429:
@@ -458,3 +533,24 @@ async def fetch_olx_search(fetch_url: str, timeout: int = 25) -> OlxSearchResult
         raise OlxFetchError(f"OLX a răspuns cu eroarea HTTP {resp.status_code}.", status_code=resp.status_code)
 
     return parse_prerendered_state(resp.text, str(resp.url))
+
+
+async def test_olx_connection(proxy_url: str = "", timeout: int = 15) -> tuple[bool, int | None, int, str]:
+    """Quickly test connectivity to OLX.ro using the given proxy (or direct if empty).
+
+    Returns (ok, http_status, latency_ms, message).
+    """
+    t0 = time.perf_counter()
+    try:
+        async with _build_async_client(timeout=timeout, proxy_url=proxy_url) as client:
+            resp = await client.get("https://www.olx.ro/oferte/")
+        latency_ms = int((time.perf_counter() - t0) * 1000)
+        if resp.status_code == 200:
+            return True, 200, latency_ms, f"Conexiune OK (HTTP 200 în {latency_ms} ms)"
+        return False, resp.status_code, latency_ms, f"OLX a răspuns cu HTTP {resp.status_code} ({latency_ms} ms)"
+    except (ProxyTimeoutError, httpx.TimeoutException):
+        latency_ms = int((time.perf_counter() - t0) * 1000)
+        return False, None, latency_ms, f"Timeout după {latency_ms} ms"
+    except (ProxyError, ProxyConnectionError, httpx.ProxyError, httpx.HTTPError, ValueError, OSError) as exc:
+        latency_ms = int((time.perf_counter() - t0) * 1000)
+        return False, None, latency_ms, str(exc)

@@ -27,8 +27,11 @@ from olx import (
     InvalidOlxUrlError,
     OlxFetchError,
     fetch_olx_search,
+    mask_proxy_url,
     normalize_olx_url,
     parse_excluded_words,
+    test_olx_connection,
+    validate_proxy_url,
 )
 
 logger = logging.getLogger(__name__)
@@ -134,6 +137,35 @@ def _build_freq_keyboard(filter_id: int, current_minutes: int, back_to_card: boo
     return InlineKeyboardMarkup(rows)
 
 
+def _build_proxy_keyboard(has_proxy: bool) -> InlineKeyboardMarkup:
+    rows = [
+        [
+            InlineKeyboardButton("✏️ Schimbă proxy", callback_data="proxyset"),
+            InlineKeyboardButton("🧪 Testează", callback_data="proxytest"),
+        ]
+    ]
+    if has_proxy:
+        rows.append([InlineKeyboardButton("🚫 Dezactivează proxy (Direct)", callback_data="proxyoff")])
+    return InlineKeyboardMarkup(rows)
+
+
+def _build_proxy_status_text(db: Database) -> tuple[str, bool]:
+    proxy_url, source = db.get_effective_proxy()
+    shown = mask_proxy_url(proxy_url)
+    text = (
+        "🌐 <b>Configurare Proxy OLX</b>\n\n"
+        f"• Activ: <code>{html.escape(shown)}</code>\n"
+        f"• Sursă: <i>{html.escape(source)}</i>\n\n"
+        "<b>Formate suportate:</b>\n"
+        "• <code>http://ip:port</code> (proxy HTTP / HTTP CONNECT pt. HTTPS)\n"
+        "• <code>https://ip:port</code> (proxy cu TLS propriu)\n"
+        "• <code>socks4://ip:port</code> / <code>socks5://ip:port</code>\n"
+        "• Cu autentificare: <code>http://user:pass@ip:port</code>\n\n"
+        "<i>Rapid: <code>/proxy http://ip:port</code> sau <code>/proxy off</code></i>"
+    )
+    return text, bool(proxy_url)
+
+
 def register_handlers(app: Application, db: Database, config: Config) -> None:
     """Attach all command, text, and inline-callback handlers to the Telegram Application."""
 
@@ -161,6 +193,7 @@ def register_handlers(app: Application, db: Database, config: Config) -> None:
             "/add — ➕ Adaugă un link de căutare OLX\n"
             "/list — 📝 Gestionează filtrele (frecvență, cuvinte excluse, pauză, ștergere)\n"
             "/check — 🔄 Verifică acum toate filtrele active\n"
+            "/proxy — 🌐 Configurează sau testează proxy-ul\n"
             "/stats — 📊 Statistici bot\n"
             "/clear — 🗑 Șterge notificările recente (ultimele 48h)"
             f"{lock_hint}",
@@ -269,13 +302,57 @@ def register_handlers(app: Application, db: Database, config: Config) -> None:
         active_filters = [f for f in all_filters if f.active]
         seen_count = db.count_seen_ads(chat_id=chat_id)
         backend = "PostgreSQL (cloud)" if db.is_postgres else "SQLite (local)"
+        proxy_url, proxy_src = db.get_effective_proxy()
 
         await update.message.reply_text(
             "📊 <b>Status bot</b>\n\n"
             f"• Filtre totale: <b>{len(all_filters)}</b> ({len(active_filters)} active)\n"
             f"• Anunțuri memorate (istoric prețuri): <b>{seen_count}</b>\n"
+            f"• Conexiune OLX: <code>{html.escape(mask_proxy_url(proxy_url))}</code> (<i>{html.escape(proxy_src)}</i>)\n"
             f"• Bază de date: <code>{backend}</code>",
             parse_mode=ParseMode.HTML,
+        )
+
+    async def cmd_proxy(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not _is_authorized(update, config):
+            await _reject_unauthorized(update)
+            return
+
+        context.user_data.pop("pending", None)
+        args = context.args or []
+        if not args:
+            text, has_proxy = _build_proxy_status_text(db)
+            await update.message.reply_text(
+                text,
+                parse_mode=ParseMode.HTML,
+                reply_markup=_build_proxy_keyboard(has_proxy),
+            )
+            return
+
+        raw_arg = " ".join(args).strip()
+        if raw_arg.lower() in {"off", "none", "clear", "direct", "disable", "reset"}:
+            db.set_setting("olx_proxy", "")
+            text, has_proxy = _build_proxy_status_text(db)
+            await update.message.reply_text(
+                "✅ Proxy dezactivat — botul se va conecta <b>direct</b> de la următorul request.\n\n" + text,
+                parse_mode=ParseMode.HTML,
+                reply_markup=_build_proxy_keyboard(has_proxy),
+            )
+            return
+
+        try:
+            validated = validate_proxy_url(raw_arg)
+        except ValueError as exc:
+            await update.message.reply_text(f"⚠️ {html.escape(str(exc))}", parse_mode=ParseMode.HTML)
+            return
+
+        db.set_setting("olx_proxy", validated)
+        text, has_proxy = _build_proxy_status_text(db)
+        await update.message.reply_text(
+            f"✅ Proxy salvat: <code>{html.escape(mask_proxy_url(validated))}</code>\n"
+            "Se aplică imediat la următorul request (fără restart).\n\n" + text,
+            parse_mode=ParseMode.HTML,
+            reply_markup=_build_proxy_keyboard(has_proxy),
         )
 
     async def cmd_clear(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -307,8 +384,13 @@ def register_handlers(app: Application, db: Database, config: Config) -> None:
             return
 
         checking_msg = await update.message.reply_text("🔎 Verific link-ul pe OLX.ro...")
+        proxy_url, _ = db.get_effective_proxy()
         try:
-            result = await fetch_olx_search(fetch_url, timeout=config.request_timeout_seconds)
+            result = await fetch_olx_search(
+                fetch_url,
+                timeout=config.request_timeout_seconds,
+                proxy_url=proxy_url,
+            )
         except OlxFetchError as exc:
             await checking_msg.edit_text(
                 f"❌ Nu am putut valida link-ul:\n<code>{html.escape(str(exc))}</code>",
@@ -316,7 +398,7 @@ def register_handlers(app: Application, db: Database, config: Config) -> None:
             )
             return
         except Exception as exc:
-            logger.exception("Unexpected error validating OLX URL %s: %s", fetch_url, exc)
+            logger.exception("Unexpected error while validating OLX URL %s", fetch_url)
             await checking_msg.edit_text(
                 f"❌ Eroare neașteptată la verificarea link-ului:\n<code>{html.escape(str(exc))}</code>",
                 parse_mode=ParseMode.HTML,
@@ -381,6 +463,38 @@ def register_handlers(app: Application, db: Database, config: Config) -> None:
         ):
             context.user_data.pop("pending", None)
             await _handle_new_olx_url(update, context, text)
+            return
+
+        if pending and pending.get("mode") == "awaiting_proxy":
+            context.user_data.pop("pending", None)
+            if text.lower() in {"off", "none", "clear", "direct", "disable"}:
+                db.set_setting("olx_proxy", "")
+                status_text, has_proxy = _build_proxy_status_text(db)
+                await update.message.reply_text(
+                    "✅ Proxy dezactivat (conexiune directă).\n\n" + status_text,
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=_build_proxy_keyboard(has_proxy),
+                )
+                return
+
+            try:
+                validated = validate_proxy_url(text)
+            except ValueError as exc:
+                context.user_data["pending"] = {"mode": "awaiting_proxy"}
+                await update.message.reply_text(
+                    f"⚠️ {html.escape(str(exc))}\n\nTrimite din nou un URL valid sau /cancel.",
+                    parse_mode=ParseMode.HTML,
+                )
+                return
+
+            db.set_setting("olx_proxy", validated)
+            status_text, has_proxy = _build_proxy_status_text(db)
+            await update.message.reply_text(
+                f"✅ Proxy salvat: <code>{html.escape(mask_proxy_url(validated))}</code>\n"
+                "Se aplică imediat la următorul request.\n\n" + status_text,
+                parse_mode=ParseMode.HTML,
+                reply_markup=_build_proxy_keyboard(has_proxy),
+            )
             return
 
         if pending and pending.get("mode") == "awaiting_excluded":
@@ -508,6 +622,50 @@ def register_handlers(app: Application, db: Database, config: Config) -> None:
             return
 
         await query.answer()
+
+        if action == "proxyset":
+            context.user_data["pending"] = {"mode": "awaiting_proxy"}
+            await query.edit_message_text(
+                "✏️ Trimite noul URL de proxy:\n\n"
+                "<b>Exemple:</b>\n"
+                "• <code>http://ip:port</code> (proxy HTTP / CONNECT pentru HTTPS)\n"
+                "• <code>https://ip:port</code> (proxy cu TLS propriu)\n"
+                "• <code>socks4://ip:port</code>\n"
+                "• <code>socks5://user:pass@ip:port</code>\n\n"
+                "<i>Trimite <code>off</code> pentru conexiune directă sau /cancel pentru anulare.</i>",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+
+        if action == "proxyoff":
+            context.user_data.pop("pending", None)
+            db.set_setting("olx_proxy", "")
+            status_text, has_proxy = _build_proxy_status_text(db)
+            await query.edit_message_text(
+                "✅ Proxy dezactivat (conexiune directă).\n\n" + status_text,
+                parse_mode=ParseMode.HTML,
+                reply_markup=_build_proxy_keyboard(has_proxy),
+            )
+            return
+
+        if action == "proxytest":
+            proxy_url, _ = db.get_effective_proxy()
+            await query.edit_message_text(
+                f"🧪 Testez conexiunea către OLX.ro prin <code>{html.escape(mask_proxy_url(proxy_url))}</code>...",
+                parse_mode=ParseMode.HTML,
+            )
+            ok, _, _, detail = await test_olx_connection(
+                proxy_url=proxy_url,
+                timeout=min(15, config.request_timeout_seconds),
+            )
+            badge = "✅" if ok else "❌"
+            status_text, has_proxy = _build_proxy_status_text(db)
+            await query.edit_message_text(
+                f"{badge} <b>Rezultat test:</b> <code>{html.escape(detail)}</code>\n\n{status_text}",
+                parse_mode=ParseMode.HTML,
+                reply_markup=_build_proxy_keyboard(has_proxy),
+            )
+            return
 
         if action == "skipexcl":
             context.user_data.pop("pending", None)
@@ -675,6 +833,7 @@ def register_handlers(app: Application, db: Database, config: Config) -> None:
     app.add_handler(CommandHandler("cancel", cmd_cancel))
     app.add_handler(CommandHandler("list", cmd_list))
     app.add_handler(CommandHandler("check", cmd_check))
+    app.add_handler(CommandHandler("proxy", cmd_proxy))
     app.add_handler(CommandHandler("stats", cmd_stats))
     app.add_handler(CommandHandler("clear", cmd_clear))
     app.add_handler(CallbackQueryHandler(handle_callback))

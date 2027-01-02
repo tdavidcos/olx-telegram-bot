@@ -108,6 +108,7 @@ def main() -> None:
                 BotCommand("list", "Gestionează filtrele salvate"),
                 BotCommand("add", "Adaugă un filtru OLX de urmărit"),
                 BotCommand("check", "Verifică acum toate filtrele active"),
+                BotCommand("proxy", "Configurează sau testează proxy-ul"),
                 BotCommand("stats", "Statistici și status bot"),
                 BotCommand("clear", "Șterge notificările recente (48h)"),
                 BotCommand("help", "Ajutor și instrucțiuni"),

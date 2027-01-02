@@ -412,8 +412,9 @@ async def check_filter_once(
     Returns (notifications_sent, error_message_or_none).
     """
     now = time.time()
+    proxy_url, _ = db.get_effective_proxy()
     try:
-        result = await fetch_olx_search(filter_rec.fetch_url, timeout=timeout)
+        result = await fetch_olx_search(filter_rec.fetch_url, timeout=timeout, proxy_url=proxy_url)
     except OlxFetchError as exc:
         err_msg = str(exc)
         new_err_count = filter_rec.consecutive_errors + 1
