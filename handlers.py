@@ -8,6 +8,8 @@ import logging
 import time
 from typing import Any
 
+from urllib.parse import quote, urlsplit, urlunsplit
+
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto, Update
 from telegram.constants import ParseMode
 from telegram.error import RetryAfter, TelegramError, TimedOut
@@ -64,7 +66,18 @@ def _format_interval(minutes: int) -> str:
     return f"{minutes}m"
 
 
-def _build_filter_keyboard(rec: FilterRecord) -> InlineKeyboardMarkup:
+def _safe_telegram_url(url: str) -> str:
+    """Percent-encode brackets, spaces, and non-ASCII chars so Telegram never rejects an inline URL button."""
+    raw = (url or "").strip()
+    if not raw.startswith(("http://", "https://")):
+        return "https://www.olx.ro/"
+    parts = urlsplit(raw)
+    safe_path = quote(parts.path, safe="/:@-._~!$&'()*+,;=%")
+    safe_query = quote(parts.query, safe="=&:@-._~!*+,;/%")
+    return urlunsplit((parts.scheme, parts.netloc, safe_path, safe_query, ""))
+
+
+def _build_filter_keyboard(rec: FilterRecord, include_url_button: bool = True) -> InlineKeyboardMarkup:
     status_icon = "🟢" if rec.active else "⏸"
     excl_list = parse_excluded_words(rec.excluded_words)
     excl_label = f"🚫 ({len(excl_list)})" if excl_list else "🚫"
@@ -73,9 +86,13 @@ def _build_filter_keyboard(rec: FilterRecord) -> InlineKeyboardMarkup:
     priv_label = "👤 Doar Privat: DA" if rec.only_private else "👤 Doar Privat: NU"
     pause_label = "⏸ Pauză" if rec.active else "▶ Pornește"
 
-    return InlineKeyboardMarkup(
+    rows: list[list[InlineKeyboardButton]] = []
+    if include_url_button:
+        label = rec.name[:52] + ("…" if len(rec.name) > 52 else "")
+        rows.append([InlineKeyboardButton(f"{status_icon} {label} ↗", url=_safe_telegram_url(rec.original_url))])
+
+    rows.extend(
         [
-            [InlineKeyboardButton(f"{status_icon} {rec.name} ↗", url=rec.original_url)],
             [
                 InlineKeyboardButton(excl_label, callback_data=f"excl:{rec.id}"),
                 InlineKeyboardButton(f"⏱ {_format_interval(rec.interval_minutes)}", callback_data=f"freqmenu:{rec.id}"),
@@ -92,11 +109,20 @@ def _build_filter_keyboard(rec: FilterRecord) -> InlineKeyboardMarkup:
             ],
         ]
     )
+    return InlineKeyboardMarkup(rows)
 
 
 def _build_filter_summary_text(rec: FilterRecord) -> str:
     status = "🟢 Activ" if rec.active else "⏸ În pauză"
-    excl = rec.excluded_words.strip() or "niciunul"
+    excl_list = parse_excluded_words(rec.excluded_words)
+    if not excl_list:
+        excl = "niciunul"
+    else:
+        joined = ", ".join(excl_list)
+        if len(joined) > 260:
+            excl = joined[:257].rsplit(",", 1)[0] + f"… (+{len(excl_list)} total)"
+        else:
+            excl = joined
     upd = "DA (preț + reactualizări)" if rec.notify_updates else "DOAR anunțuri noi & modificări preț"
     promo = "Ignorate" if rec.ignore_promoted else "Incluse"
     seller = "Doar persoane fizice" if rec.only_private else "Toți (privat + firme)"
@@ -113,8 +139,9 @@ def _build_filter_summary_text(rec: FilterRecord) -> str:
         f"⭐ Promovate: {promo} · 👤 Vânzători: {seller}",
     ]
     if rec.last_error:
-        lines.append(f"⚠️ Ultima eroare: <i>{html.escape(rec.last_error)}</i>")
-    return "\n".join(lines)
+        err_short = rec.last_error[:260] + ("…" if len(rec.last_error) > 260 else "")
+        lines.append(f"⚠️ Ultima eroare: <i>{html.escape(err_short)}</i>")
+    return "\n".join(lines)[:3800]
 
 
 def _build_freq_keyboard(filter_id: int, current_minutes: int, back_to_card: bool = True) -> InlineKeyboardMarkup:
@@ -296,15 +323,17 @@ def register_handlers(app: Application, db: Database, config: Config) -> None:
 
         for idx, rec in enumerate(items):
             if idx > 0:
-                await asyncio.sleep(0.08)
+                await asyncio.sleep(0.12)
+            sent_card = False
             for attempt in range(2):
                 try:
                     await update.message.reply_text(
                         _build_filter_summary_text(rec),
                         parse_mode=ParseMode.HTML,
-                        reply_markup=_build_filter_keyboard(rec),
+                        reply_markup=_build_filter_keyboard(rec, include_url_button=True),
                         disable_web_page_preview=True,
                     )
+                    sent_card = True
                     break
                 except RetryAfter as exc:
                     await asyncio.sleep(float(exc.retry_after) + 0.5)
@@ -314,8 +343,20 @@ def register_handlers(app: Application, db: Database, config: Config) -> None:
                     else:
                         logger.warning("Timed out sending /list card for filter #%s", rec.id)
                 except TelegramError as exc:
-                    logger.warning("Failed sending /list card for filter #%s: %s", rec.id, exc)
+                    logger.warning("Failed sending /list card for filter #%s (%s); retrying without URL button.", rec.id, exc)
                     break
+
+            if not sent_card:
+                # Guaranteed fallback without inline URL button so no filter is ever hidden from /list
+                try:
+                    await update.message.reply_text(
+                        _build_filter_summary_text(rec),
+                        parse_mode=ParseMode.HTML,
+                        reply_markup=_build_filter_keyboard(rec, include_url_button=False),
+                        disable_web_page_preview=True,
+                    )
+                except TelegramError as exc:
+                    logger.error("Fallback /list card also failed for filter #%s: %s", rec.id, exc)
 
     async def cmd_check(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not _is_authorized(update, config):

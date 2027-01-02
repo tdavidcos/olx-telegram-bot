@@ -420,6 +420,27 @@ class TestChangeDetectionAndDb(unittest.TestCase):
         self.assertFalse(calls[1][1])
         self.assertIn("category_id=12", res_fb.api_url)
 
+    def test_safe_telegram_url_and_long_filter_summary(self) -> None:
+        from handlers import _build_filter_summary_text, _safe_telegram_url
+
+        dirty_url = "https://www.olx.ro/hârșova_76559/q-Sub woofer/?search[dist]=75&search[order]=created_at:desc"
+        clean = _safe_telegram_url(dirty_url)
+        self.assertNotIn("[", clean)
+        self.assertNotIn("]", clean)
+        self.assertNotIn(" ", clean)
+        self.assertTrue(clean.isascii())
+
+        self.db.update_filter(
+            self.filter_rec.id,
+            excluded_words=", ".join(f"brand{i}" for i in range(100)),
+            last_error="E" * 500,
+        )
+        rec = self.db.get_filter(self.filter_rec.id)
+        assert rec is not None
+        summary = _build_filter_summary_text(rec)
+        self.assertLessEqual(len(summary), 3800)
+        self.assertIn("total)", summary)
+
     def test_sample_ads_preview_prioritizes_non_promoted(self) -> None:
         ads = [
             _sample_ad(ad_id=10, title="Promovat 1", is_promoted=True),
