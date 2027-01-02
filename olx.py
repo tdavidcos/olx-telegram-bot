@@ -499,42 +499,121 @@ def _build_async_client(timeout: int = 25, proxy_url: str = "") -> httpx.AsyncCl
     return httpx.AsyncClient(**common_kwargs, transport=transport)
 
 
+@dataclass
+class FetchTrace:
+    """Tracks live stage & timings of an OLX fetch so slow checks report exact bottlenecks."""
+
+    stage: str = "inițializare"
+    proxy_label: str = "Direct (fără proxy)"
+    bytes_received: int = 0
+    started_at: float = field(default_factory=time.perf_counter)
+    connect_ms: int | None = None
+    download_ms: int | None = None
+    parse_ms: int | None = None
+
+    @property
+    def elapsed_seconds(self) -> float:
+        return time.perf_counter() - self.started_at
+
+    def describe_bottleneck(self) -> str:
+        using_proxy = self.proxy_label != "Direct (fără proxy)"
+        if self.stage == "conectare proxy / OLX":
+            return (
+                "Proxy-ul nu răspunde sau handshake-ul e blocat"
+                if using_proxy
+                else "OLX.ro sau rețeaua serverului răspunde greu"
+            )
+        if self.stage == "descărcare pagină OLX":
+            kb = self.bytes_received // 1024
+            if using_proxy:
+                return f"Proxy lent la descărcare ({kb} KB primiți până acum)"
+            return f"Descărcare lentă de la OLX ({kb} KB primiți până acum)"
+        if self.stage == "parsare anunțuri (CPU)":
+            return "CPU-ul serverului e încărcat la parsarea paginii OLX"
+        if self.stage == "salvare DB":
+            return "Baza de date (Neon / SQLite) răspunde greu"
+        return "Operațiune în curs"
+
+    def format_timings(self) -> str:
+        parts: list[str] = []
+        if self.connect_ms is not None:
+            parts.append(f"conectare: {self.connect_ms / 1000:.1f}s")
+        if self.download_ms is not None:
+            parts.append(f"descărcare: {self.download_ms / 1000:.1f}s")
+        if self.parse_ms is not None:
+            parts.append(f"parsare: {self.parse_ms / 1000:.1f}s")
+        return " · ".join(parts)
+
+
 async def fetch_olx_search(
     fetch_url: str,
     timeout: int = 25,
     proxy_url: str | None = None,
+    trace: FetchTrace | None = None,
 ) -> OlxSearchResult:
-    """Fetch an OLX.ro search page asynchronously and return parsed results."""
+    """Fetch an OLX.ro search page asynchronously with a hard total timeout and stage tracing."""
     effective_proxy = os.getenv("OLX_PROXY", "").strip() if proxy_url is None else proxy_url.strip()
+    t = trace if trace is not None else FetchTrace()
+    t.proxy_label = mask_proxy_url(effective_proxy)
+    t.started_at = time.perf_counter()
+    t.stage = "conectare proxy / OLX"
+
+    async def _do_http_fetch() -> tuple[int, str, str]:
+        async with _build_async_client(timeout=timeout, proxy_url=effective_proxy) as client:
+            t_conn0 = time.perf_counter()
+            async with client.stream("GET", fetch_url) as resp:
+                t.connect_ms = int((time.perf_counter() - t_conn0) * 1000)
+                status = resp.status_code
+                final_url = str(resp.url)
+                if status >= 400:
+                    return status, final_url, ""
+
+                t.stage = "descărcare pagină OLX"
+                t_dl0 = time.perf_counter()
+                chunks: list[bytes] = []
+                async for chunk in resp.aiter_bytes():
+                    chunks.append(chunk)
+                    t.bytes_received += len(chunk)
+                t.download_ms = int((time.perf_counter() - t_dl0) * 1000)
+                encoding = resp.encoding or "utf-8"
+                body_text = b"".join(chunks).decode(encoding, errors="ignore")
+                return status, final_url, body_text
 
     try:
-        async with _build_async_client(timeout=timeout, proxy_url=effective_proxy) as client:
-            resp = await client.get(fetch_url)
-    except (ProxyTimeoutError, httpx.TimeoutException) as exc:
-        via = f" prin proxy ({mask_proxy_url(effective_proxy)})" if effective_proxy else ""
-        raise OlxFetchError(f"Timeout la conectarea{via} către OLX.ro.") from exc
+        # Hard total deadline prevents stalled/dripping proxies from hanging forever
+        status_code, final_url, html_text = await asyncio.wait_for(_do_http_fetch(), timeout=timeout)
+    except (asyncio.TimeoutError, ProxyTimeoutError, httpx.TimeoutException) as exc:
+        raise OlxFetchError(
+            f"Timeout total ({timeout}s) în etapa [{t.stage}]. "
+            f"Cauză: {t.describe_bottleneck()}. Conexiune: {t.proxy_label}."
+        ) from exc
     except (ProxyConnectionError, httpx.ConnectError) as exc:
-        via = f" la proxy ({mask_proxy_url(effective_proxy)})" if effective_proxy else " la OLX.ro"
-        raise OlxFetchError(f"Nu mă pot conecta{via}: {exc}") from exc
+        raise OlxFetchError(
+            f"Nu mă pot conecta în etapa [{t.stage}] ({t.proxy_label}): {exc}"
+        ) from exc
     except (ProxyError, httpx.ProxyError) as exc:
         raise OlxFetchError(
-            f"Eroare proxy: {exc}. "
+            f"Eroare proxy ({t.proxy_label}): {exc}. "
             "Verifică schema (un proxy HTTP CONNECT pentru site-uri HTTPS folosește http://, nu https://)."
         ) from exc
     except ValueError as exc:
         raise OlxFetchError(f"Configurare proxy invalidă: {exc}") from exc
     except (httpx.HTTPError, OSError) as exc:
-        raise OlxFetchError(f"Eroare de rețea la OLX.ro: {exc}") from exc
+        raise OlxFetchError(f"Eroare de rețea în etapa [{t.stage}]: {exc}") from exc
 
-    if resp.status_code == 429:
+    if status_code == 429:
         raise OlxFetchError("OLX a limitat temporar cererile (HTTP 429).", status_code=429)
-    if resp.status_code == 403:
+    if status_code == 403:
         raise OlxFetchError("Acces refuzat temporar de OLX (HTTP 403).", status_code=403)
-    if resp.status_code >= 400:
-        raise OlxFetchError(f"OLX a răspuns cu eroarea HTTP {resp.status_code}.", status_code=resp.status_code)
+    if status_code >= 400:
+        raise OlxFetchError(f"OLX a răspuns cu eroarea HTTP {status_code}.", status_code=status_code)
 
     # Offload CPU-heavy 4MB HTML / JSON parsing to a worker thread so Telegram's event loop stays instant
-    return await asyncio.to_thread(parse_prerendered_state, resp.text, str(resp.url))
+    t.stage = "parsare anunțuri (CPU)"
+    t_parse0 = time.perf_counter()
+    parsed = await asyncio.to_thread(parse_prerendered_state, html_text, final_url)
+    t.parse_ms = int((time.perf_counter() - t_parse0) * 1000)
+    return parsed
 
 
 async def test_olx_connection(proxy_url: str = "", timeout: int = 15) -> tuple[bool, int | None, int, str]:

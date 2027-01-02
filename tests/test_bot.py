@@ -282,14 +282,45 @@ class TestChangeDetectionAndDb(unittest.TestCase):
             validate_proxy_url("ftp://127.0.0.1:21")
 
     def test_proxy_error_converted_to_olx_fetch_error(self) -> None:
+        from unittest.mock import MagicMock
+
         fake_client = AsyncMock()
         fake_client.__aenter__.return_value = fake_client
-        fake_client.get.side_effect = ProxyError("Invalid proxy response")
+        fake_client.stream = MagicMock(side_effect=ProxyError("Invalid proxy response"))
 
         with patch("olx._build_async_client", return_value=fake_client):
             with self.assertRaises(OlxFetchError) as ctx:
                 asyncio.run(fetch_olx_search("https://www.olx.ro/oferte/", proxy_url="http://127.0.0.1:8080"))
             self.assertIn("Invalid proxy response", str(ctx.exception))
+
+    def test_hard_timeout_reports_exact_stage(self) -> None:
+        from olx import FetchTrace
+
+        class SlowStream:
+            async def __aenter__(self):
+                await asyncio.sleep(5)
+
+            async def __aexit__(self, *args):
+                return False
+
+        fake_client = AsyncMock()
+        fake_client.__aenter__.return_value = fake_client
+        fake_client.stream = lambda *a, **kw: SlowStream()
+
+        trace = FetchTrace()
+        with patch("olx._build_async_client", return_value=fake_client):
+            with self.assertRaises(OlxFetchError) as ctx:
+                asyncio.run(
+                    fetch_olx_search(
+                        "https://www.olx.ro/oferte/",
+                        timeout=0.05,
+                        proxy_url="http://127.0.0.1:8080",
+                        trace=trace,
+                    )
+                )
+            msg = str(ctx.exception)
+            self.assertIn("conectare proxy / OLX", msg)
+            self.assertIn("Proxy-ul nu răspunde", msg)
 
     def test_sample_ads_preview_prioritizes_non_promoted(self) -> None:
         ads = [

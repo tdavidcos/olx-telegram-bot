@@ -16,6 +16,7 @@ from telegram.error import TelegramError
 from db import Database, FilterRecord, SeenAdRecord
 from olx import (
     MAX_PHOTOS_PER_AD,
+    FetchTrace,
     OlxAd,
     OlxFetchError,
     clean_description_snippet,
@@ -406,18 +407,22 @@ async def check_filter_once(
     db: Database,
     filter_rec: FilterRecord,
     timeout: int = 25,
+    trace: FetchTrace | None = None,
 ) -> tuple[int, str | None]:
     """Check one filter against OLX, notify on changes, and update DB.
 
     Returns (notifications_sent, error_message_or_none).
     """
     now = time.time()
+    t = trace if trace is not None else FetchTrace()
+    t.stage = "salvare DB"
     proxy_url, _ = await asyncio.to_thread(db.get_effective_proxy)
     try:
-        result = await fetch_olx_search(filter_rec.fetch_url, timeout=timeout, proxy_url=proxy_url)
+        result = await fetch_olx_search(filter_rec.fetch_url, timeout=timeout, proxy_url=proxy_url, trace=t)
     except OlxFetchError as exc:
         err_msg = str(exc)
         new_err_count = filter_rec.consecutive_errors + 1
+        t.stage = "salvare DB"
         await asyncio.to_thread(
             db.update_filter,
             filter_rec.id,
@@ -428,6 +433,7 @@ async def check_filter_once(
         logger.warning("Filter #%s (%s) check failed (#%s): %s", filter_rec.id, filter_rec.name, new_err_count, err_msg)
         return 0, err_msg
 
+    t.stage = "salvare DB"
     seen_map = await asyncio.to_thread(db.get_seen_ads_map, filter_rec.id)
     events, ads_to_upsert = detect_changes(filter_rec, result.ads, seen_map)
 

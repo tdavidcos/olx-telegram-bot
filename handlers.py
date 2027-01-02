@@ -24,6 +24,7 @@ from config import Config
 from db import Database, FilterRecord
 from monitor import check_filter_once, send_sample_ads
 from olx import (
+    FetchTrace,
     InvalidOlxUrlError,
     OlxFetchError,
     fetch_olx_search,
@@ -135,6 +136,42 @@ def _build_freq_keyboard(filter_id: int, current_minutes: int, back_to_card: boo
     if back_to_card:
         rows.append([InlineKeyboardButton("← Înapoi", callback_data=f"card:{filter_id}")])
     return InlineKeyboardMarkup(rows)
+
+
+async def _run_with_slow_notice(
+    coro: Any,
+    edit_fn: Any,
+    label: str,
+    trace: FetchTrace,
+    timeout_seconds: int,
+    slow_after: float = 15.0,
+) -> Any:
+    """Run an async OLX check; if it takes > slow_after seconds, edit status message with live diagnostic."""
+
+    async def _watchdog() -> None:
+        await asyncio.sleep(slow_after)
+        elapsed = int(trace.elapsed_seconds)
+        diag_text = (
+            f"⏳ <b>Verificarea durează deja {elapsed}s</b> pentru <b>{html.escape(label)}</b>...\n"
+            f"• Etapă curentă: <code>{html.escape(trace.stage)}</code>\n"
+            f"• Conexiune: <code>{html.escape(trace.proxy_label)}</code>\n"
+            f"• Diagnostic: <i>{html.escape(trace.describe_bottleneck())}</i>\n"
+            f"• Timeout maxim automat: {timeout_seconds}s"
+        )
+        try:
+            await edit_fn(diag_text, parse_mode=ParseMode.HTML)
+        except TelegramError:
+            pass
+
+    watchdog_task = asyncio.create_task(_watchdog())
+    try:
+        return await coro
+    finally:
+        watchdog_task.cancel()
+        try:
+            await watchdog_task
+        except asyncio.CancelledError:
+            pass
 
 
 def _build_proxy_keyboard(has_proxy: bool) -> InlineKeyboardMarkup:
@@ -294,17 +331,41 @@ def register_handlers(app: Application, db: Database, config: Config) -> None:
         status_msg = await update.message.reply_text(f"🔄 Verific {len(items)} filtru(e) active pe OLX...")
         total_sent = 0
         errors = 0
-        for rec in items:
-            sent, err = await check_filter_once(context.bot, db, rec, timeout=config.request_timeout_seconds)
+        for idx, rec in enumerate(items, start=1):
+            trace = FetchTrace()
+            try:
+                await status_msg.edit_text(
+                    f"🔄 Verific ({idx}/{len(items)}): <b>{html.escape(rec.name)}</b>...",
+                    parse_mode=ParseMode.HTML,
+                )
+            except TelegramError:
+                pass
+            try:
+                sent, err = await _run_with_slow_notice(
+                    check_filter_once(
+                        context.bot,
+                        db,
+                        rec,
+                        timeout=config.request_timeout_seconds,
+                        trace=trace,
+                    ),
+                    status_msg.edit_text,
+                    rec.name,
+                    trace,
+                    timeout_seconds=config.request_timeout_seconds,
+                )
+            except Exception as exc:
+                logger.exception("Unexpected error during /check for filter #%s", rec.id)
+                sent, err = 0, str(exc)
             total_sent += sent
             if err:
                 errors += 1
-            if len(items) > 1:
-                await asyncio.sleep(1.0)
+            if idx < len(items):
+                await asyncio.sleep(0.8)
 
-        summary = f"✅ Verificare finalizată: <b>{total_sent}</b> notificări noi."
+        summary = f"✅ Verificare finalizată ({len(items)} filtre): <b>{total_sent}</b> notificări noi."
         if errors:
-            summary += f" (⚠️ {errors} erori)"
+            summary += f" (⚠️ {errors} erori — vezi detalii în /list)"
         await status_msg.edit_text(summary, parse_mode=ParseMode.HTML)
 
     async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -399,12 +460,20 @@ def register_handlers(app: Application, db: Database, config: Config) -> None:
             return
 
         checking_msg = await update.message.reply_text("🔎 Verific link-ul pe OLX.ro...")
-        proxy_url, _ = db.get_effective_proxy()
+        proxy_url, _ = await asyncio.to_thread(db.get_effective_proxy)
+        trace = FetchTrace(proxy_label=mask_proxy_url(proxy_url))
         try:
-            result = await fetch_olx_search(
-                fetch_url,
-                timeout=config.request_timeout_seconds,
-                proxy_url=proxy_url,
+            result = await _run_with_slow_notice(
+                fetch_olx_search(
+                    fetch_url,
+                    timeout=config.request_timeout_seconds,
+                    proxy_url=proxy_url,
+                    trace=trace,
+                ),
+                checking_msg.edit_text,
+                "link-ul OLX",
+                trace,
+                timeout_seconds=config.request_timeout_seconds,
             )
         except OlxFetchError as exc:
             await checking_msg.edit_text(
@@ -810,10 +879,32 @@ def register_handlers(app: Application, db: Database, config: Config) -> None:
                 f"🔎 Verific <b>{html.escape(rec.name)}</b> pe OLX...",
                 parse_mode=ParseMode.HTML,
             )
-            sent, err = await check_filter_once(context.bot, db, rec, timeout=config.request_timeout_seconds)
-            updated = db.get_filter(rec.id)
-            assert updated is not None
-            note = f"⚠️ Eroare: {html.escape(err)}" if err else f"✅ Verificat acum ({sent} notificări noi)."
+            trace = FetchTrace()
+            try:
+                sent, err = await _run_with_slow_notice(
+                    check_filter_once(
+                        context.bot,
+                        db,
+                        rec,
+                        timeout=config.request_timeout_seconds,
+                        trace=trace,
+                    ),
+                    query.edit_message_text,
+                    rec.name,
+                    trace,
+                    timeout_seconds=config.request_timeout_seconds,
+                )
+            except Exception as exc:
+                logger.exception("Unexpected error in button check for filter #%s", rec.id)
+                sent, err = 0, f"Eroare internă în etapa [{trace.stage}]: {exc}"
+
+            updated = await asyncio.to_thread(db.get_filter, rec.id) or rec
+            if err:
+                note = f"⚠️ <b>Eroare ({trace.elapsed_seconds:.1f}s):</b> <code>{html.escape(err)}</code>"
+            else:
+                timings = trace.format_timings()
+                timing_str = f" [{timings}]" if timings else ""
+                note = f"✅ Verificat în <b>{trace.elapsed_seconds:.1f}s</b> ({sent} notificări noi).{html.escape(timing_str)}"
             await query.edit_message_text(
                 f"{note}\n\n{_build_filter_summary_text(updated)}",
                 parse_mode=ParseMode.HTML,
