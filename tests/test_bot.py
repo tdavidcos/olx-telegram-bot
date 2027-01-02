@@ -531,12 +531,15 @@ class TestProxyRotationManager(unittest.TestCase):
         self.assertEqual(tried, ["http://bad.proxy:8080", "socks5://user:pass@good.proxy:1080"])
 
         st = pm.get_state()
-        self.assertEqual(st.entries[0].status, "failed")
-        self.assertTrue(st.entries[0].is_in_cooldown())
-        self.assertEqual(st.entries[1].status, "ok")
-        self.assertEqual(st.current_index, 1)
+        # After bad.proxy fails and good.proxy succeeds, good.proxy is auto-promoted to primary #1 (index 0)!
+        self.assertEqual(st.entries[0].url, "socks5://user:pass@good.proxy:1080")
+        self.assertEqual(st.entries[0].status, "ok")
+        self.assertEqual(st.entries[1].url, "http://bad.proxy:8080")
+        self.assertEqual(st.entries[1].status, "failed")
+        self.assertTrue(st.entries[1].is_in_cooldown())
+        self.assertEqual(st.current_index, 0)
 
-        # Next candidate list should put the healthy sticky proxy FIRST and cooled-down proxy LAST
+        # Next candidate list should put the promoted primary proxy FIRST and cooled-down proxy LAST
         next_cands, _ = pm.get_candidate_proxies()
         self.assertEqual(next_cands[0], "socks5://user:pass@good.proxy:1080")
         self.assertEqual(next_cands[1], "http://bad.proxy:8080")
@@ -606,6 +609,36 @@ class TestProxyRotationManager(unittest.TestCase):
         self.assertIn("good1.proxy", report)
         self.assertIn("bad.proxy", report)
         self.assertIn("good2.proxy", report)
+
+    def test_auto_promote_fastest_best_proxy_and_7day_stale_cleanup(self) -> None:
+        import time as _time
+        from proxy_manager import ProxyManager
+
+        pm = ProxyManager(self.db, cooldown_seconds=60, stale_days=7)
+        pm.add_proxies("http://slow.proxy:8080\nhttp://fast.proxy:8080\nhttp://dead.proxy:8080")
+        pm.set_enabled(True)
+
+        t0 = _time.time()
+        # slow.proxy succeeds at 4500ms, fast.proxy succeeds at 600ms -> fast.proxy promoted to #1!
+        pm.mark_success("http://slow.proxy:8080", latency_ms=4500.0, now=t0)
+        pm.mark_success("http://fast.proxy:8080", latency_ms=600.0, now=t0 + 1)
+        st = pm.get_state(now=t0 + 2)
+        self.assertEqual(st.entries[0].url, "http://fast.proxy:8080")
+        self.assertEqual(st.entries[1].url, "http://slow.proxy:8080")
+
+        # Mark dead.proxy as failed right now (0 days old -> must NOT be removed yet!)
+        pm.mark_failure("http://dead.proxy:8080", "Timeout", now=t0 + 2)
+        self.assertEqual(len(pm.get_state(now=t0 + 3).entries), 3)
+
+        # Simulate 8 days later -> dead.proxy has had no response for >= 7 days, auto-removed!
+        eight_days_later = t0 + 8 * 86400
+        # Keep fast & slow alive (or check that only failed >=7d is pruned)
+        pm.mark_success("http://fast.proxy:8080", latency_ms=550.0, now=eight_days_later)
+        st_after = pm.get_state(now=eight_days_later)
+        urls_after = [e.url for e in st_after.entries]
+        self.assertNotIn("http://dead.proxy:8080", urls_after)
+        self.assertIn("http://fast.proxy:8080", urls_after)
+        self.assertIn("http://slow.proxy:8080", urls_after)
 
     def test_sample_ads_preview_prioritizes_non_promoted(self) -> None:
         ads = [

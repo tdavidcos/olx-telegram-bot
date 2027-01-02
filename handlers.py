@@ -259,7 +259,7 @@ def _build_pool_status_text(proxy_manager: ProxyManager) -> tuple[str, int]:
     rot_badge = "🟢 ACTIVĂ" if st.enabled else "⚪ DEZACTIVATĂ"
     lines = [
         "🔄 <b>Listă Proxy-uri & Rotație Automată</b>",
-        f"Status rotație: <b>{rot_badge}</b> · Cooldown eșec: <b>{st.cooldown_seconds}s</b>",
+        f"Status rotație: <b>{rot_badge}</b> · Cooldown: <b>{st.cooldown_seconds}s</b> · Auto-curățare: <b>{st.stale_days} zile</b>",
         "",
     ]
     if not st.entries:
@@ -267,7 +267,7 @@ def _build_pool_status_text(proxy_manager: ProxyManager) -> tuple[str, int]:
     else:
         for idx, entry in enumerate(st.entries):
             num = idx + 1
-            pointer = " ◀" if st.enabled and idx == (st.current_index % len(st.entries)) else ""
+            crown = "🏆 " if idx == 0 and entry.status == "ok" else ""
             if entry.is_in_cooldown(now):
                 badge = f"⏳ ({entry.cooldown_remaining(now)}s)"
             elif entry.status == "ok":
@@ -277,10 +277,17 @@ def _build_pool_status_text(proxy_manager: ProxyManager) -> tuple[str, int]:
             else:
                 badge = "⚪"
             masked = html.escape(mask_proxy_url(entry.url))
-            lines.append(f"{num}. {badge} <code>{masked}</code>{pointer}")
+            metrics: list[str] = []
+            if entry.avg_latency_ms > 0:
+                metrics.append(f"{entry.avg_latency_ms / 1000:.1f}s")
+            total_req = entry.success_count + entry.failure_count
+            if total_req > 0:
+                metrics.append(f"{entry.success_count}/{total_req}")
+            meta_str = f" <i>({' · '.join(metrics)})</i>" if metrics else ""
+            lines.append(f"{num}. {crown}{badge} <code>{masked}</code>{meta_str}")
         lines.append("")
         if st.enabled:
-            lines.append("<i>La fiecare request, botul încearcă proxy-urile pe rând cu failover automat.</i>")
+            lines.append("<i>Cel mai rapid și stabil proxy urcă automat pe #1 🏆; cele moarte de ≥7 zile se șterg automat.</i>")
         else:
             lines.append("<i>Rotația este oprită — se folosește proxy-ul unic din /proxy (sau conexiune directă).</i>")
 

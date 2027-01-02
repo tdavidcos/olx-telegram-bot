@@ -897,6 +897,7 @@ async def fetch_olx_search(
     total = len(candidates)
 
     for attempt_idx, candidate in enumerate(candidates):
+        t_cand = time.perf_counter()
         try:
             result = await _fetch_olx_with_single_proxy(
                 fetch_url=fetch_url,
@@ -905,8 +906,9 @@ async def fetch_olx_search(
                 t=t,
                 api_url=api_url,
             )
+            elapsed_ms = (time.perf_counter() - t_cand) * 1000
             if proxy_manager is not None and using_rotation and candidate:
-                await asyncio.to_thread(proxy_manager.mark_success, candidate, attempt_idx)
+                await asyncio.to_thread(proxy_manager.mark_success, candidate, attempt_idx, elapsed_ms)
             return result
         except OlxFetchError as exc:
             last_error = exc
@@ -1000,7 +1002,7 @@ async def test_olx_connection(
             )
             elapsed = time.perf_counter() - t_start
             if proxy_manager is not None and using_pool and candidate:
-                await asyncio.to_thread(proxy_manager.mark_success, candidate, 0)
+                await asyncio.to_thread(proxy_manager.mark_success, candidate, 0, elapsed * 1000)
             logger.info(
                 "Proxy test OK (%d/%d) via %s in %.2fs [source=%s, ads=%d, %s]",
                 idx,
