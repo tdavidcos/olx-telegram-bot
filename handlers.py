@@ -1065,18 +1065,36 @@ def register_handlers(
         if action == "proxytest":
             proxy_url, _ = db.get_effective_proxy()
             tid = uuid.uuid4().hex[:8]
+            cancel_kb = _cancel_task_keyboard(tid)
+            test_timeout = max(30, config.request_timeout_seconds)
+
+            async def _on_proxy_progress(idx: int, total: int, cand: str) -> None:
+                step = f" ({idx}/{total})" if total > 1 else ""
+                try:
+                    await query.edit_message_text(
+                        f"🧪 Testez conexiunea OLX{step} (timeout {test_timeout}s):\n"
+                        f"<code>{html.escape(mask_proxy_url(cand))}</code>...",
+                        parse_mode=ParseMode.HTML,
+                        reply_markup=cancel_kb,
+                    )
+                except TelegramError:
+                    pass
+
             await query.edit_message_text(
-                f"🧪 Testez conexiunea către OLX.ro prin <code>{html.escape(mask_proxy_url(proxy_url))}</code>...",
+                f"🧪 Pornesc testul OLX (timeout {test_timeout}s)...",
                 parse_mode=ParseMode.HTML,
-                reply_markup=_cancel_task_keyboard(tid),
+                reply_markup=cancel_kb,
             )
             try:
-                ok, _, _, detail = await _run_cancellable(
+                ok, _, report = await _run_cancellable(
                     chat_id,
                     tid,
                     test_olx_connection(
                         proxy_url=proxy_url,
-                        timeout=min(15, config.request_timeout_seconds),
+                        timeout=test_timeout,
+                        proxy_manager=pm,
+                        test_all_pool=False,
+                        on_progress=_on_proxy_progress,
                     ),
                 )
             except asyncio.CancelledError:
@@ -1090,7 +1108,7 @@ def register_handlers(
             badge = "✅" if ok else "❌"
             status_text, has_proxy = _build_proxy_status_text(db, pm)
             await query.edit_message_text(
-                f"{badge} <b>Rezultat test:</b> <code>{html.escape(detail)}</code>\n\n{status_text}",
+                f"{badge} <b>Rezultat test:</b>\n<code>{html.escape(report)}</code>\n\n{status_text}"[:4000],
                 parse_mode=ParseMode.HTML,
                 reply_markup=_build_proxy_keyboard(has_proxy),
             )
@@ -1198,18 +1216,34 @@ def register_handlers(
 
         if action == "pooltest":
             tid = uuid.uuid4().hex[:8]
+            cancel_kb = _cancel_task_keyboard(tid)
+            test_timeout = max(30, config.request_timeout_seconds)
+
+            async def _on_pool_progress(idx: int, total: int, cand: str) -> None:
+                try:
+                    await query.edit_message_text(
+                        f"🧪 Testez proxy <b>{idx}/{total}</b> (timeout {test_timeout}s/proxy):\n"
+                        f"<code>{html.escape(mask_proxy_url(cand))}</code>...",
+                        parse_mode=ParseMode.HTML,
+                        reply_markup=cancel_kb,
+                    )
+                except TelegramError:
+                    pass
+
             await query.edit_message_text(
-                "🧪 Testez lista de proxy-uri cu failover către OLX.ro...",
+                f"🧪 Testez pe rând toate proxy-urile din listă (timeout {test_timeout}s/proxy)...",
                 parse_mode=ParseMode.HTML,
-                reply_markup=_cancel_task_keyboard(tid),
+                reply_markup=cancel_kb,
             )
             try:
-                ok, _, _, detail = await _run_cancellable(
+                ok, _, report = await _run_cancellable(
                     chat_id,
                     tid,
                     test_olx_connection(
-                        timeout=min(15, config.request_timeout_seconds),
+                        timeout=test_timeout,
                         proxy_manager=pm,
+                        test_all_pool=True,
+                        on_progress=_on_pool_progress,
                     ),
                 )
             except asyncio.CancelledError:
@@ -1223,7 +1257,7 @@ def register_handlers(
             badge = "✅" if ok else "❌"
             text, _ = _build_pool_status_text(pm)
             await query.edit_message_text(
-                f"{badge} <b>Rezultat test:</b> <code>{html.escape(detail)}</code>\n\n{text}",
+                f"{badge} <b>Rezultat test listă:</b>\n<code>{html.escape(report)}</code>\n\n{text}"[:4000],
                 parse_mode=ParseMode.HTML,
                 reply_markup=_build_pool_keyboard(pm),
             )

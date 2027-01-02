@@ -322,7 +322,7 @@ class TestChangeDetectionAndDb(unittest.TestCase):
                     )
                 )
             msg = str(ctx.exception)
-            self.assertIn("conectare", msg)
+            self.assertIn("connect", msg)
             self.assertIn("Proxy-ul nu răspunde", msg)
 
     def test_json_api_primary_and_html_fallback(self) -> None:
@@ -573,6 +573,39 @@ class TestProxyRotationManager(unittest.TestCase):
         self.assertEqual(len(st_after_del.entries), 1)
         st_cleared = pm.clear_proxies()
         self.assertEqual(len(st_cleared.entries), 0)
+
+    def test_pool_test_checks_all_proxies_with_min_30s_timeout_and_per_proxy_report(self) -> None:
+        from olx import OlxSearchResult, test_olx_connection
+        from proxy_manager import ProxyManager
+
+        pm = ProxyManager(self.db)
+        pm.add_proxies("socks5://good1.proxy:1080\nsocks4://bad.proxy:1080\nhttp://good2.proxy:8080")
+        pm.set_enabled(True)
+
+        seen_calls: list[tuple[str, int]] = []
+
+        async def fake_single(fetch_url, timeout, effective_proxy, t, api_url=""):
+            seen_calls.append((effective_proxy, timeout))
+            if "bad.proxy" in effective_proxy:
+                t.stage = "connect proxy / TLS"
+                raise OlxFetchError("Timeout (30.0s/30s) în faza [connect proxy / TLS].")
+            return OlxSearchResult(ads=[], total_elements=5, source="json_api")
+
+        with patch("olx._fetch_olx_with_single_proxy", side_effect=fake_single):
+            ok, items, report = asyncio.run(
+                test_olx_connection(timeout=10, proxy_manager=pm, test_all_pool=True)
+            )
+
+        self.assertTrue(ok)
+        # Must test ALL 3 proxies, not stop at the first working one, with >= 30s timeout each
+        self.assertEqual(len(seen_calls), 3)
+        self.assertTrue(all(to >= 30 for _, to in seen_calls))
+        self.assertEqual([it.ok for it in items], [True, False, True])
+        self.assertIn("2/3 proxy-uri funcționale", report)
+        self.assertIn("connect proxy / TLS", report)
+        self.assertIn("good1.proxy", report)
+        self.assertIn("bad.proxy", report)
+        self.assertIn("good2.proxy", report)
 
     def test_sample_ads_preview_prioritizes_non_promoted(self) -> None:
         ads = [

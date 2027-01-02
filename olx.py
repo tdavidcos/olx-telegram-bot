@@ -695,18 +695,18 @@ class FetchTrace:
 
     def describe_bottleneck(self) -> str:
         using_proxy = self.proxy_label != "Direct (fără proxy)"
-        if "conectare" in self.stage:
+        if "connect" in self.stage or "conectare" in self.stage:
             return (
-                "Proxy-ul nu răspunde sau handshake-ul e blocat"
+                "Proxy-ul nu răspunde sau handshake-ul TCP/TLS e blocat"
                 if using_proxy
                 else "OLX.ro sau rețeaua serverului răspunde greu"
             )
-        if "descărcare" in self.stage:
+        if "citire" in self.stage or "descărcare" in self.stage:
             kb = self.bytes_received // 1024
             if using_proxy:
-                return f"Proxy lent la descărcare ({kb} KB primiți până acum)"
-            return f"Descărcare lentă de la OLX ({kb} KB primiți până acum)"
-        if self.stage == "parsare anunțuri (CPU)":
+                return f"Proxy lent la citirea răspunsului ({kb} KB primiți până acum)"
+            return f"Citire lentă de la OLX ({kb} KB primiți până acum)"
+        if "parsare" in self.stage:
             return "CPU-ul serverului e încărcat la parsarea paginii OLX"
         if self.stage == "salvare DB":
             return "Baza de date (Neon / SQLite) răspunde greu"
@@ -715,9 +715,9 @@ class FetchTrace:
     def format_timings(self) -> str:
         parts: list[str] = []
         if self.connect_ms is not None:
-            parts.append(f"conectare: {self.connect_ms / 1000:.1f}s")
+            parts.append(f"connect/TLS: {self.connect_ms / 1000:.1f}s")
         if self.download_ms is not None:
-            parts.append(f"descărcare: {self.download_ms / 1000:.1f}s")
+            parts.append(f"citire: {self.download_ms / 1000:.1f}s")
         if self.parse_ms is not None:
             parts.append(f"parsare: {self.parse_ms / 1000:.1f}s")
         return " · ".join(parts)
@@ -730,8 +730,9 @@ async def _stream_url(
     trace: FetchTrace,
     accept_json: bool = False,
 ) -> tuple[int, str, str]:
-    """Stream an HTTP GET request with hard total deadline and live trace updates."""
-    trace.stage = "conectare API JSON OLX" if accept_json else "conectare proxy / OLX"
+    """Stream an HTTP GET request with hard total deadline, phase tracking, and detailed failure logging."""
+    trace.stage = "connect proxy / TLS"
+    req_t0 = time.perf_counter()
 
     async def _do_http_fetch() -> tuple[int, str, str]:
         async with _build_async_client(timeout=int(max(5, timeout)), proxy_url=effective_proxy) as client:
@@ -744,7 +745,7 @@ async def _stream_url(
                 if status >= 400:
                     return status, final_url, ""
 
-                trace.stage = "descărcare JSON OLX" if accept_json else "descărcare pagină OLX"
+                trace.stage = "citire răspuns JSON" if accept_json else "citire răspuns HTML"
                 t_dl0 = time.perf_counter()
                 chunks: list[bytes] = []
                 async for chunk in resp.aiter_bytes():
@@ -758,23 +759,54 @@ async def _stream_url(
     try:
         return await asyncio.wait_for(_do_http_fetch(), timeout=timeout)
     except (asyncio.TimeoutError, ProxyTimeoutError, httpx.TimeoutException) as exc:
+        elapsed = time.perf_counter() - req_t0
+        logger.warning(
+            "OLX timeout after %.2fs in phase [%s] via %s (received=%dB)",
+            elapsed,
+            trace.stage,
+            trace.proxy_label,
+            trace.bytes_received,
+        )
         raise OlxFetchError(
-            f"Timeout total ({timeout:g}s) în etapa [{trace.stage}]. "
-            f"Cauză: {trace.describe_bottleneck()}. Conexiune: {trace.proxy_label}."
+            f"Timeout ({elapsed:.1f}s/{timeout:g}s) în faza [{trace.stage}]. "
+            f"Cauză: {trace.describe_bottleneck()}."
         ) from exc
     except (ProxyConnectionError, httpx.ConnectError) as exc:
+        elapsed = time.perf_counter() - req_t0
+        logger.warning(
+            "OLX connect error after %.2fs in phase [%s] via %s: %s",
+            elapsed,
+            trace.stage,
+            trace.proxy_label,
+            exc,
+        )
         raise OlxFetchError(
-            f"Nu mă pot conecta în etapa [{trace.stage}] ({trace.proxy_label}): {exc}"
+            f"Eroare conectare după {elapsed:.1f}s în faza [{trace.stage}]: {exc}"
         ) from exc
     except (ProxyError, httpx.ProxyError) as exc:
+        elapsed = time.perf_counter() - req_t0
+        logger.warning(
+            "OLX proxy error after %.2fs in phase [%s] via %s: %s",
+            elapsed,
+            trace.stage,
+            trace.proxy_label,
+            exc,
+        )
         raise OlxFetchError(
-            f"Eroare proxy ({trace.proxy_label}): {exc}. "
-            "Verifică schema (un proxy HTTP CONNECT pentru site-uri HTTPS folosește http://, nu https://)."
+            f"Eroare proxy după {elapsed:.1f}s în faza [{trace.stage}]: {exc}"
         ) from exc
     except ValueError as exc:
         raise OlxFetchError(f"Configurare proxy invalidă: {exc}") from exc
     except (httpx.HTTPError, OSError) as exc:
-        raise OlxFetchError(f"Eroare de rețea în etapa [{trace.stage}]: {exc}") from exc
+        elapsed = time.perf_counter() - req_t0
+        logger.warning(
+            "OLX network error after %.2fs in phase [%s] via %s: %s",
+            elapsed,
+            trace.stage,
+            trace.proxy_label,
+            exc,
+        )
+        raise OlxFetchError(f"Eroare rețea după {elapsed:.1f}s în faza [{trace.stage}]: {exc}") from exc
 
 
 async def _fetch_olx_with_single_proxy(
@@ -902,55 +934,137 @@ async def fetch_olx_search(
     raise last_error
 
 
+TEST_OLX_HTML_URL = "https://www.olx.ro/oferte/q-telefon/?search%5Border%5D=created_at:desc"
+TEST_OLX_API_URL = "https://www.olx.ro/api/v1/offers?offset=0&limit=5&query=telefon&sort_by=created_at:desc"
+
+
+@dataclass
+class ProxyTestItem:
+    proxy_url: str
+    ok: bool
+    elapsed_seconds: float
+    stage: str
+    source: str = ""
+    ads_count: int = 0
+    error: str = ""
+
+
 async def test_olx_connection(
     proxy_url: str = "",
-    timeout: int = 15,
+    timeout: int = 30,
     proxy_manager: Any = None,
-) -> tuple[bool, int | None, int, str]:
-    """Quickly test connectivity to OLX.ro using a single proxy, direct connection, or ProxyManager rotation.
+    test_all_pool: bool = False,
+    on_progress: Any = None,
+) -> tuple[bool, list[ProxyTestItem], str]:
+    """Test OLX connectivity using the EXACT same client & JSON/HTML fetch path as real searches.
 
-    Returns (ok, http_status, latency_ms, message).
+    - Uses at least 30s timeout per proxy (SOCKS proxies can have high latency).
+    - When testing a proxy pool, tests EVERY proxy in the list and reports per-proxy timings & phase errors.
+    Returns (any_ok, items, summary_report).
     """
-    t0 = time.perf_counter()
-    if proxy_manager is not None:
-        candidates, using_rotation = await asyncio.to_thread(proxy_manager.get_candidate_proxies)
-    else:
-        candidates, using_rotation = [proxy_url], False
+    effective_timeout = max(30, int(timeout))
+    using_pool = False
 
-    last_detail = "Eroare necunoscută"
-    last_status: int | None = None
+    if proxy_manager is not None:
+        st = await asyncio.to_thread(proxy_manager.get_state)
+        if (test_all_pool and st.entries) or (st.enabled and st.entries):
+            candidates = [e.url for e in st.entries]
+            using_pool = True
+        else:
+            candidates = [proxy_url]
+    else:
+        candidates = [proxy_url]
+
+    if not candidates:
+        candidates = [""]
+
+    items: list[ProxyTestItem] = []
     total = len(candidates)
 
-    for attempt_idx, candidate in enumerate(candidates):
-        t_one = time.perf_counter()
-        try:
-            async with _build_async_client(timeout=timeout, proxy_url=candidate) as client:
-                resp = await asyncio.wait_for(client.get("https://www.olx.ro/oferte/"), timeout=timeout)
-            one_ms = int((time.perf_counter() - t_one) * 1000)
-            total_ms = int((time.perf_counter() - t0) * 1000)
-            if resp.status_code == 200:
-                if proxy_manager is not None and using_rotation and candidate:
-                    await asyncio.to_thread(proxy_manager.mark_success, candidate, attempt_idx)
-                via = f" prin {mask_proxy_url(candidate)}" if candidate else " (Direct)"
-                return True, 200, total_ms, f"Conexiune OK{via} (HTTP 200 în {one_ms} ms)"
-            last_status = resp.status_code
-            last_detail = f"HTTP {resp.status_code} prin {mask_proxy_url(candidate)} ({one_ms} ms)"
-            if proxy_manager is not None and using_rotation and candidate:
-                await asyncio.to_thread(proxy_manager.mark_failure, candidate, last_detail)
-            if using_rotation and resp.status_code in PROXY_FAILOVER_STATUSES and attempt_idx < total - 1:
-                continue
-            break
-        except (asyncio.TimeoutError, ProxyTimeoutError, httpx.TimeoutException):
-            one_ms = int((time.perf_counter() - t_one) * 1000)
-            last_detail = f"Timeout după {one_ms} ms ({mask_proxy_url(candidate)})"
-            if proxy_manager is not None and using_rotation and candidate:
-                await asyncio.to_thread(proxy_manager.mark_failure, candidate, last_detail)
-        except (ProxyError, ProxyConnectionError, httpx.ProxyError, httpx.HTTPError, ValueError, OSError) as exc:
-            last_detail = f"{exc} ({mask_proxy_url(candidate)})"
-            if proxy_manager is not None and using_rotation and candidate:
-                await asyncio.to_thread(proxy_manager.mark_failure, candidate, last_detail)
+    for idx, candidate in enumerate(candidates, start=1):
+        if on_progress is not None:
+            try:
+                await on_progress(idx, total, candidate)
+            except Exception:
+                pass
 
-    total_ms = int((time.perf_counter() - t0) * 1000)
-    if using_rotation:
-        return False, last_status, total_ms, f"Toate proxy-urile din listă au eșuat ({total}/{total}). Ultima eroare: {last_detail}"
-    return False, last_status, total_ms, last_detail
+        trace = FetchTrace(proxy_label=mask_proxy_url(candidate))
+        t_start = time.perf_counter()
+        try:
+            res = await _fetch_olx_with_single_proxy(
+                fetch_url=TEST_OLX_HTML_URL,
+                timeout=effective_timeout,
+                effective_proxy=candidate,
+                t=trace,
+                api_url=TEST_OLX_API_URL,
+            )
+            elapsed = time.perf_counter() - t_start
+            if proxy_manager is not None and using_pool and candidate:
+                await asyncio.to_thread(proxy_manager.mark_success, candidate, 0)
+            logger.info(
+                "Proxy test OK (%d/%d) via %s in %.2fs [source=%s, ads=%d, %s]",
+                idx,
+                total,
+                mask_proxy_url(candidate),
+                elapsed,
+                res.source,
+                len(res.ads),
+                trace.format_timings(),
+            )
+            items.append(
+                ProxyTestItem(
+                    proxy_url=candidate,
+                    ok=True,
+                    elapsed_seconds=elapsed,
+                    stage="ok",
+                    source=res.source,
+                    ads_count=len(res.ads),
+                )
+            )
+        except OlxFetchError as exc:
+            elapsed = time.perf_counter() - t_start
+            err_text = str(exc)
+            if proxy_manager is not None and using_pool and candidate:
+                await asyncio.to_thread(proxy_manager.mark_failure, candidate, err_text)
+            logger.warning(
+                "Proxy test FAILED (%d/%d) via %s after %.2fs in phase [%s]: %s",
+                idx,
+                total,
+                mask_proxy_url(candidate),
+                elapsed,
+                trace.stage,
+                err_text,
+            )
+            items.append(
+                ProxyTestItem(
+                    proxy_url=candidate,
+                    ok=False,
+                    elapsed_seconds=elapsed,
+                    stage=trace.stage,
+                    error=err_text,
+                )
+            )
+
+    ok_count = sum(1 for it in items if it.ok)
+    report_lines: list[str] = []
+    for idx, it in enumerate(items, start=1):
+        label = mask_proxy_url(it.proxy_url)
+        prefix = f"{idx}. " if total > 1 else ""
+        if it.ok:
+            src_label = "JSON API" if it.source == "json_api" else "HTML"
+            report_lines.append(
+                f"{prefix}✅ {label} — {it.elapsed_seconds:.1f}s ({src_label}, {it.ads_count} anunțuri)"
+            )
+        else:
+            short_err = it.error[:140] + ("…" if len(it.error) > 140 else "")
+            report_lines.append(
+                f"{prefix}❌ {label} — {it.elapsed_seconds:.1f}s [{it.stage}]: {short_err}"
+            )
+
+    if total > 1:
+        header = f"Rezultat: {ok_count}/{total} proxy-uri funcționale (timeout {effective_timeout}s/proxy)"
+        summary = header + "\n" + "\n".join(report_lines)
+    else:
+        summary = report_lines[0] if report_lines else "Niciun proxy testat."
+
+    return ok_count > 0, items, summary
